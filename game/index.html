@@ -1,0 +1,1697 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GARUDA-1 — Penjelajah Sabuk Asteroid</title>
+<style>
+  html,body{margin:0;padding:0;background:#04060f;height:100%;overflow:hidden}
+  #wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:#04060f}
+  canvas{display:block;width:100vw;height:100vh;object-fit:contain;background:#070b1e;cursor:crosshair}
+  .hudbtn{position:fixed;z-index:5;font:600 13px system-ui,sans-serif;color:#eaf2ff;
+    background:rgba(10,18,40,.85);border:1px solid #3a5a8c;border-radius:8px;padding:7px 12px;cursor:pointer}
+  .hudbtn:hover{background:rgba(30,48,86,.95)}
+  #btnMap{bottom:12px;right:14px}
+  #btnLog{bottom:12px;right:104px}
+  #btnMute{bottom:12px;right:188px}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="960" height="540" tabindex="0"></canvas></div>
+<button class="hudbtn" id="btnMute">Suara: ON</button>
+<button class="hudbtn" id="btnLog">Log (L)</button>
+<button class="hudbtn" id="btnMap">Peta (M)</button>
+<script>
+"use strict";
+/* GARUDA-1: Penjelajah Sabuk Asteroid — top-down 2D space exploration.
+   Kapten Bima memetakan sektor sabuk asteroid: scan 3 planet + 1 stasiun
+   rusak, tambang 60 Kristal, lalu docking di Stasiun Garuda. Dibuat untuk
+   bounty make.fun "Make the best space exploration game". Semua art adalah
+   ilustrasi hasil generate (game/assets/), tanpa URL eksternal. */
+const CONFIG = {
+  WORLD_W: 4200, WORLD_H: 3200,
+  THRUST: 260, ROT_SPEED: 3.6, DAMP: 0.32, BRAKE_DAMP: 2.6, MAX_SPEED: 360,
+  FUEL_MAX: 100, FUEL_THRUST: 2.6, FUEL_IDLE: 1.0, FUEL_EMERGENCY: 10,
+  HULL_MAX: 100, AST_DAMAGE: 8, FLARE_DPS: 10,
+  MINE_RANGE: 290, MINE_RATE: 2, AST_DRAIN: 6, AST_HP: 30, WIN_KRISTAL: 60,
+  SCAN_RANGE: 470, SCAN_CD: 0.8, DOCK_RANGE: 175, DOCK_SPEED: 70,
+  SHIP_R: 18, STEP: 1/120,
+  FUEL_CAN_AMOUNT: 25, FUEL_CAN_RESPAWN: 60, CAN_PICKUP_R: 44,
+  ANOMALY_BONUS: 5,
+  CLUE_RANGE: 260, CLUE_REWARD: 15,
+  ALIEN_TRIGGER_R: 300, ALIEN_THRUST_MULT: 1.25, ALIEN_FUEL_MULT: 0.8
+};
+const VW = 960, VH = 540;
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+
+/* ---------- hi-DPI backing store: render at native display resolution ----------
+   The canvas was fixed 960x540 and CSS-stretched to the viewport, so on a
+   1080p laptop everything was drawn at half resolution then upscaled (soft/
+   blurry). The backing store now matches the CSS size x devicePixelRatio
+   (capped at 2); the logical coordinate system stays 960x540 — only the
+   backing resolution changes, so no game logic, camera, zoom or HUD layout
+   moves. render() re-applies the scale transform every frame. */
+let DPR = 1;
+function resizeCanvas() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  const w = canvas.clientWidth || VW, h = canvas.clientHeight || VH;
+  canvas.width = Math.max(1, Math.round(w * DPR));
+  canvas.height = Math.max(1, Math.round(h * DPR));
+}
+window.addEventListener('resize', resizeCanvas);
+resizeCanvas();
+// Toasts must end before the bottom-right DOM buttons (Suara/Log/Peta), whose
+// left edge in logical coords is ~687 at the narrowest viewport: 16 + 640 = 656.
+const TOAST_MAXW = VW - 320;
+
+/* ---------- assets ---------- */
+const ASSETS = {
+  ship: 'assets/ship.png', astA: 'assets/asteroid-crystal-a.png',
+  astB: 'assets/asteroid-crystal-b.png', rock: 'assets/asteroid-rock.png',
+  sangkuriang: 'assets/planet-sangkuriang.png', dewiSri: 'assets/planet-dewi-sri.png',
+  bromo9: 'assets/planet-bromo9.png', station: 'assets/station.png',
+  nebula: 'assets/nebula.jpg', fuelCan: 'assets/fuel-canister.png',
+  cargo: 'assets/cargo.png', satellite: 'assets/satellite.png', capsule: 'assets/capsule.png',
+  clue: 'assets/clue.png', alien: 'assets/alien.png', zyx: 'assets/zyx.png'
+};
+const IMGS = {};
+let assetsLoaded = 0, assetsTotal = Object.keys(ASSETS).length;
+for (const k in ASSETS) {
+  const im = new Image();
+  im.onload = () => { assetsLoaded++; };
+  im.onerror = () => { assetsLoaded++; };
+  im.src = ASSETS[k];
+  IMGS[k] = im;
+}
+
+/* ---------- audio (WebAudio, synthesized; no files) ---------- */
+let AC = null, masterGain = null, muted = false, droneNodes = null;
+function ensureAudio() {
+  if (AC) { if (AC.state === 'suspended') AC.resume(); return; }
+  try {
+    AC = new (window.AudioContext || window.webkitAudioContext)();
+    masterGain = AC.createGain(); masterGain.gain.value = 0.9;
+    const comp = AC.createDynamicsCompressor();
+    masterGain.connect(comp); comp.connect(AC.destination);
+    // quiet ambient drone: two detuned sines, slow LFO
+    const g = AC.createGain(); g.gain.value = 0.035; g.connect(masterGain);
+    const o1 = AC.createOscillator(); o1.type = 'sine'; o1.frequency.value = 55;
+    const o2 = AC.createOscillator(); o2.type = 'sine'; o2.frequency.value = 82.4;
+    const lfo = AC.createOscillator(); lfo.frequency.value = 0.07;
+    const lg = AC.createGain(); lg.gain.value = 0.015;
+    lfo.connect(lg); lg.connect(g.gain);
+    o1.connect(g); o2.connect(g); o1.start(); o2.start(); lfo.start();
+    droneNodes = { o1, o2, lfo, g };
+  } catch (e) { AC = null; }
+}
+function tone(freq, dur, type, vol, slideTo) {
+  if (!AC || muted) return;
+  try {
+    const t = AC.currentTime;
+    const o = AC.createOscillator(), g = AC.createGain();
+    o.type = type || 'sine'; o.frequency.setValueAtTime(freq, t);
+    if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, t + dur);
+    g.gain.setValueAtTime(vol || 0.12, t);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(masterGain); o.start(t); o.stop(t + dur + 0.02);
+  } catch (e) {}
+}
+function noiseBurst(dur, vol, low) {
+  if (!AC || muted) return;
+  try {
+    const t = AC.currentTime, len = Math.floor(AC.sampleRate * dur);
+    const buf = AC.createBuffer(1, len, AC.sampleRate), d = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / len);
+    const src = AC.createBufferSource(); src.buffer = buf;
+    const f = AC.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = low || 800;
+    const g = AC.createGain(); g.gain.value = vol || 0.2;
+    src.connect(f); f.connect(g); g.connect(masterGain); src.start(t);
+  } catch (e) {}
+}
+const SFX = {
+  mine: () => { tone(880 + Math.random() * 120, 0.08, 'sine', 0.05); },
+  clink: () => { tone(1320, 0.12, 'sine', 0.09); tone(1760, 0.1, 'sine', 0.05); },
+  scan: () => { tone(660, 0.15, 'sine', 0.1); setTimeout(() => tone(990, 0.2, 'sine', 0.1), 120); },
+  hit: () => { noiseBurst(0.18, 0.25, 500); tone(90, 0.2, 'sine', 0.2, 45); },
+  dock: () => { tone(523, 0.15, 'sine', 0.1); setTimeout(() => tone(784, 0.25, 'sine', 0.1), 140); },
+  warn: () => { tone(440, 0.12, 'square', 0.04); setTimeout(() => tone(440, 0.12, 'square', 0.04), 180); },
+  win: () => { [523, 659, 784, 1047].forEach((f, i) => setTimeout(() => tone(f, 0.3, 'sine', 0.11), i * 150)); },
+  lose: () => { [392, 311, 233].forEach((f, i) => setTimeout(() => tone(f, 0.35, 'sine', 0.1), i * 200)); }
+};
+
+/* ---------- helpers ---------- */
+function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
+function wrap(v, n) { return ((v % n) + n) % n; }
+function dist(ax, ay, bx, by) { const dx = ax - bx, dy = ay - by; return Math.sqrt(dx * dx + dy * dy); }
+function fmtTime(s) { const m = Math.floor(s / 60), ss = Math.floor(s % 60); return (m < 10 ? '0' : '') + m + ':' + (ss < 10 ? '0' : '') + ss; }
+function rnd(a, b) { return a + Math.random() * (b - a); }
+function pick(arr) { return arr[Math.floor(Math.random() * arr.length)]; }
+
+/* ---------- state ---------- */
+let mode = 'menu'; // menu | playing | paused | win | over
+let showMap = false, showLog = false;
+let time = 0, shake = 0, hitStop = 0, scanCd = 0, warnPlayed = false;
+let zoomCur = 1, bankCur = 0; // render-only feel state (never touches the sim)
+let toasts = [];
+let dialog = null; // alien encounter dialog open (mode 'dialog') — must be resolved by choosing A or B
+let dialogBtns = { a: null, b: null }; // screen rects of the dialog choice buttons (click hit-test)
+let particles = [];
+let logEntries = [];
+let visited = []; // fog-of-war trail points {x,y}
+let visitTimer = 0;
+
+const ship = {
+  x: 640, y: 1600, vx: 0, vy: 0, angle: 0,
+  fuel: CONFIG.FUEL_MAX, hull: CONFIG.HULL_MAX, kristal: 0,
+  invuln: 0, docked: false, dockedAt: null, emergency: 0, thrusting: false, alienBoost: false
+};
+const SITES = [
+  { id: 'home', name: 'Stasiun Garuda', kind: 'station', x: 420, y: 1600, r: 130, img: 'station',
+    blurb: 'Stasiun Garuda — markas kita. Docking di sini mengisi bahan bakar dan memperbaiki hull.' },
+  { id: 'sangkuriang', name: 'Sangkuriang', kind: 'planet', x: 3350, y: 700, r: 200, img: 'sangkuriang', scanned: false,
+    blurb: 'Sangkuriang — planet bercincin warna teal. Cincin emasnya mengandung debu kristal langka.' },
+  { id: 'dewisri', name: 'Dewi Sri', kind: 'planet', x: 3600, y: 2500, r: 180, img: 'dewiSri', scanned: false,
+    blurb: 'Dewi Sri — planet es. Di bawah kerak esnya terdeteksi danau air cair yang hangat.' },
+  { id: 'bromo9', name: 'Bromo-9', kind: 'planet', x: 900, y: 700, r: 180, img: 'bromo9', scanned: false,
+    blurb: 'Bromo-9 — planet lava. Sungai lavanya mengalir seperti urat api di batu hitam.' },
+  { id: 'nusantara2', name: 'Stasiun Nusantara-2', kind: 'derelict', x: 3300, y: 2600, r: 120, img: 'station', scanned: false,
+    blurb: 'Stasiun Nusantara-2 — stasiun rusak yang hilang kontak 12 tahun lalu. Rekaman terakhir: "kristalnya bernyanyi".' }
+];
+/* ---------- optional anomalies (scannable, +5 Kristal each, NOT required for the win) ---------- */
+const ANOMALIES = [
+  { id: 'cargo', name: 'Peti Kargo Hanyut', kind: 'anomaly', x: 1750, y: 2350, r: 90, img: 'cargo', rot: 0.5, scanned: false,
+    blurb: 'Peti Kargo Hanyut — peti kargo dari kapal pengangkut yang hilang. Di dalamnya: suku cadang + 5 Kristal.' },
+  { id: 'satellite', name: 'Satelit Tua', kind: 'anomaly', x: 2450, y: 950, r: 95, img: 'satellite', rot: -0.3, scanned: false,
+    blurb: 'Satelit Tua — satelit cuaca era lama, panel suryanya bengkok. Memorinya menyimpan peta sabuk lama + 5 Kristal.' },
+  { id: 'capsule', name: 'Kapsul Penyelamat', kind: 'anomaly', x: 2950, y: 1750, r: 80, img: 'capsule', rot: 0, scanned: false,
+    blurb: 'Kapsul Penyelamat — kapsul darurat kosong, beacon-nya masih menyala. Di rak penyimpanan ada 5 Kristal.' }
+];
+/* ---------- mystery quest: "Astronot Tersesat" — 5 clues, one story ----------
+   Lt. Arka, Ekspedisi Cakra-7, hilang tiga tahun lalu. Kumpulkan kelima clue
+   (E di dekatnya) untuk mengungkap nasibnya. Bukan syarat menang. */
+const CLUES = [
+  { id: 'clue1', x: 700, y: 2400, taken: false,
+    text: 'Clue 1/5 — Helm astronot yang retak, visornya masih menyala redup. Di dalamnya terukir nama: "Lt. Arka".' },
+  { id: 'clue2', x: 1500, y: 600, taken: false,
+    text: 'Clue 2/5 — Patch misi yang sobek: "Ekspedisi Cakra-7" — misi yang dinyatakan hilang tiga tahun lalu.' },
+  { id: 'clue3', x: 2600, y: 2900, taken: false,
+    text: 'Clue 3/5 — Rekaman suara terakhir: "...oksigen menipis, tapi aku melihat cahaya di balik cincin Sangkuriang..."' },
+  { id: 'clue4', x: 3400, y: 1400, taken: false,
+    text: 'Clue 4/5 — Tangki oksigen kosong, katupnya sengaja dibuka — ia membagi oksigennya dengan seseorang.' },
+  { id: 'clue5', x: 3900, y: 2000, taken: false,
+    text: 'Clue 5/5 — Beacon darurat yang masih berdenyut lemah. Sinyalnya mengarah ke Kapsul Penyelamat...' }
+];
+function clueCount() { return CLUES.filter(c => c.taken).length; }
+/* ---------- alien encounter: one vessel, one choice, one-time only ---------- */
+const ALIEN_SITE = { id: 'alien', name: 'Kapal Asing', x: 3850, y: 1500, r: 130, done: false };
+/* ---------- fuel canisters: 3 per route home -> each main site, respawn 60 s after pickup ---------- */
+let fuelCans = [];
+function spawnFuelCans() {
+  fuelCans = [];
+  const home = SITES[0];
+  for (const t of SITES.slice(1)) {
+    for (const f of [0.3, 0.5, 0.7]) {
+      const bx = home.x + (t.x - home.x) * f, by = home.y + (t.y - home.y) * f;
+      let x = bx, y = by, ok = false, guard = 0;
+      while (!ok && guard++ < 40) {
+        const jx = bx + rnd(-90, 90), jy = by + rnd(-90, 90);
+        ok = true;
+        if (dist(jx, jy, home.x, home.y) < 260) ok = false;
+        for (const s of SITES) if (dist(jx, jy, s.x, s.y) < s.r + 110) ok = false;
+        for (const an of ANOMALIES) if (dist(jx, jy, an.x, an.y) < an.r + 90) ok = false;
+        if (dist(jx, jy, ALIEN_SITE.x, ALIEN_SITE.y) < 260) ok = false;
+        for (const c of CLUES) if (dist(jx, jy, c.x, c.y) < 160) ok = false;
+        for (const a of asteroids) if (dist(jx, jy, a.x, a.y) < a.r + 70) ok = false;
+        for (const c of fuelCans) if (dist(jx, jy, c.x, c.y) < 140) ok = false;
+        if (ok) { x = jx; y = jy; }
+      }
+      fuelCans.push({ x, y, taken: false, respawn: 0, bob: rnd(0, Math.PI * 2) });
+    }
+  }
+}
+/* ---------- comet (ambient, visual only — no collision) ---------- */
+let comet = null, cometTimer = 18;
+const FLARE_ZONES = [
+  { x: 2000, y: 1200, r: 280, vx: 9, vy: 6 },
+  { x: 2600, y: 2100, r: 320, vx: -7, vy: 8 }
+];
+let asteroids = [];
+function spawnAsteroids() {
+  asteroids = [];
+  const placed = [];
+  function farEnough(x, y, minD) {
+    if (dist(x, y, 420, 1600) < 420) return false; // keep home area clear
+    for (const s of SITES) if (dist(x, y, s.x, s.y) < s.r + minD) return false;
+    for (const an of ANOMALIES) if (dist(x, y, an.x, an.y) < an.r + 90) return false;
+    if (dist(x, y, ALIEN_SITE.x, ALIEN_SITE.y) < 220) return false;
+    for (const c of CLUES) if (dist(x, y, c.x, c.y) < 120) return false;
+    for (const p of placed) if (dist(x, y, p.x, p.y) < 130) return false;
+    return true;
+  }
+  let crystal = 0, rock = 0, guard = 0;
+  while ((crystal < 20 || rock < 18) && guard++ < 900) {
+    // denser belt in the middle of the map, sparser near home
+    const x = Math.random() < 0.7 ? rnd(1200, 3300) : rnd(500, 3800);
+    const y = rnd(350, 2900);
+    if (!farEnough(x, y, 90)) continue;
+    const isCrystal = crystal < 20 && (rock >= 18 || Math.random() < 0.55);
+    const r = isCrystal ? rnd(34, 52) : rnd(30, 56);
+    asteroids.push({
+      x, y, vx: rnd(-16, 16), vy: rnd(-14, 14), rot: rnd(0, Math.PI * 2),
+      vr: rnd(-0.25, 0.25), r, kind: isCrystal ? 'crystal' : 'rock',
+      img: isCrystal ? pick(['astA', 'astB']) : 'rock', hp: CONFIG.AST_HP, maxHp: CONFIG.AST_HP
+    });
+    placed.push({ x, y });
+    if (isCrystal) crystal++; else rock++;
+  }
+}
+spawnAsteroids();
+spawnFuelCans();
+
+const cam = { x: 0, y: 0 };
+function resetGame() {
+  ship.x = 640; ship.y = 1600; ship.vx = 0; ship.vy = 0; ship.angle = 0;
+  ship.fuel = CONFIG.FUEL_MAX; ship.hull = CONFIG.HULL_MAX; ship.kristal = 0;
+  ship.invuln = 0; ship.docked = false; ship.dockedAt = null; ship.emergency = 0; ship.thrusting = false;
+  ship.alienBoost = false;
+  for (const s of SITES) if (s.id !== 'home') s.scanned = false;
+  for (const an of ANOMALIES) an.scanned = false;
+  for (const c of CLUES) c.taken = false;
+  ALIEN_SITE.done = false;
+  dialog = null;
+  logEntries = []; toasts = []; particles = []; visited = [];
+  time = 0; shake = 0; hitStop = 0; scanCd = 0; warnPlayed = false;
+  showMap = false; showLog = false;
+  spawnAsteroids();
+  spawnFuelCans();
+  comet = null; cometTimer = 18;
+  addLog('Kapten Bima — Garuda-1 lepas landas dari Stasiun Garuda. Sektor sabuk asteroid menunggu dipetakan.');
+}
+function addLog(text) {
+  logEntries.push({ t: time, text });
+  toasts.push({ text, t: 0, life: 5 });
+  if (toasts.length > 3) toasts.shift();
+}
+function scannedCount() { return SITES.filter(s => s.id !== 'home' && s.scanned).length; }
+function objectivesDone() { return scannedCount() === 4 && ship.kristal >= CONFIG.WIN_KRISTAL; }
+
+/* ---------- input ---------- */
+const keys = {};
+let mouse = { x: 0, y: 0, down: false, wx: 0, wy: 0 };
+function canvasPos(e) {
+  const r = canvas.getBoundingClientRect();
+  return { x: (e.clientX - r.left) * (VW / r.width), y: (e.clientY - r.top) * (VH / r.height) };
+}
+window.addEventListener('keydown', (e) => {
+  const k = e.key.toLowerCase();
+  if (['arrowup', 'arrowdown', 'arrowleft', 'arrowright', ' '].includes(k)) e.preventDefault();
+  if (e.repeat) return;
+  keys[k] = true;
+  if (mode === 'menu' && (k === 'enter' || k === ' ')) startGame();
+  else if ((mode === 'win' || mode === 'over') && (k === 'r' || k === 'enter')) { resetGame(); mode = 'playing'; }
+  else if (mode === 'playing') {
+    if (k === 'p') { mode = 'paused'; }
+    else if (k === 'm') showMap = !showMap;
+    else if (k === 'l') showLog = !showLog;
+    else if (k === 'e') tryScan();
+  } else if (mode === 'paused' && k === 'p') mode = 'playing';
+  else if (mode === 'dialog') {
+    // Esc is deliberately ignored here: the player must choose A or B
+    if (k === '1') alienChoose('A');
+    else if (k === '2') alienChoose('B');
+  }
+  if (k === 'm' && (mode === 'win' || mode === 'over')) showMap = !showMap;
+});
+window.addEventListener('keyup', (e) => { keys[e.key.toLowerCase()] = false; });
+window.addEventListener('blur', () => { for (const k in keys) keys[k] = false; mouse.down = false; if (mode === 'playing') mode = 'paused'; });
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { for (const k in keys) keys[k] = false; mouse.down = false; if (mode === 'playing') mode = 'paused'; }
+});
+canvas.addEventListener('mousedown', (e) => {
+  canvas.focus();
+  if (mode === 'dialog') {
+    // the dialog must be resolved by choosing A or B — clicks elsewhere do nothing
+    const p = canvasPos(e);
+    if (hitBtn(dialogBtns.a, p)) alienChoose('A');
+    else if (hitBtn(dialogBtns.b, p)) alienChoose('B');
+    return;
+  }
+  const p = canvasPos(e); mouse.x = p.x; mouse.y = p.y; mouse.down = true;
+  if (mode === 'menu') startGame();
+  else if (mode === 'win' || mode === 'over') { resetGame(); mode = 'playing'; }
+});
+window.addEventListener('mouseup', () => { mouse.down = false; });
+canvas.addEventListener('mousemove', (e) => {
+  const p = canvasPos(e); mouse.x = p.x; mouse.y = p.y;
+  mouse.wx = p.x + cam.x; mouse.wy = p.y + cam.y;
+});
+canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+function bindBtn(id, fn) { document.getElementById(id).addEventListener('click', (e) => { e.stopPropagation(); fn(); }); }
+bindBtn('btnMute', () => {
+  muted = !muted;
+  document.getElementById('btnMute').textContent = muted ? 'Suara: OFF' : 'Suara: ON';
+  if (!muted) ensureAudio();
+});
+bindBtn('btnLog', () => { if (mode === 'playing' || mode === 'paused') showLog = !showLog; });
+bindBtn('btnMap', () => { if (mode === 'playing' || mode === 'paused') showMap = !showMap; });
+function startGame() {
+  ensureAudio();
+  if (mode === 'menu') { resetGame(); mode = 'playing'; }
+}
+
+/* ---------- actions ---------- */
+function tryScan() {
+  if (mode !== 'playing' || scanCd > 0) return;
+  // mystery quest first: the nearest untaken clue in range wins the E press
+  let bestClue = null, bcd = CONFIG.CLUE_RANGE;
+  for (const c of CLUES) {
+    if (c.taken) continue;
+    const d = dist(ship.x, ship.y, c.x, c.y);
+    if (d < bcd) { bcd = d; bestClue = c; }
+  }
+  if (bestClue) {
+    bestClue.taken = true;
+    scanCd = CONFIG.SCAN_CD;
+    addLog(bestClue.text);
+    SFX.scan();
+    particles.push({ x: bestClue.x, y: bestClue.y, r: 10, vr: 260, life: 0.9, max: 0.9, kind: 'ring', color: '#7CF5DD' });
+    if (CLUES.every(c => c.taken)) {
+      ship.kristal = Math.min(999, ship.kristal + CONFIG.CLUE_REWARD);
+      addLog('MISTERI TERPECAHKAN — Lt. Arka membagi oksigennya dengan rekannya agar ia selamat, lalu menghilang di balik cincin Sangkuriang. Beacon-nya masih berdenyut... suatu hari ia akan pulang. +15 Kristal, Lencana Penyelamat diperoleh.');
+      SFX.clink();
+    }
+    return;
+  }
+  let best = null, bd = CONFIG.SCAN_RANGE;
+  for (const s of SITES) {
+    if (s.id === 'home' || s.scanned) continue;
+    const d = dist(ship.x, ship.y, s.x, s.y) - s.r;
+    if (d < bd) { bd = d; best = s; }
+  }
+  // anomalies compete for the scan too — nearest unscanned target wins
+  let bestAn = null, bad = CONFIG.SCAN_RANGE;
+  for (const an of ANOMALIES) {
+    if (an.scanned) continue;
+    const d = dist(ship.x, ship.y, an.x, an.y) - an.r;
+    if (d < bad) { bad = d; bestAn = an; }
+  }
+  if (bestAn && (!best || bad < bd)) {
+    bestAn.scanned = true;
+    scanCd = CONFIG.SCAN_CD;
+    ship.kristal = Math.min(999, ship.kristal + CONFIG.ANOMALY_BONUS);
+    addLog(bestAn.blurb); // blurb already starts with the name — don't repeat it
+    SFX.scan();
+    particles.push({ x: bestAn.x, y: bestAn.y, r: 10, vr: 260, life: 0.9, max: 0.9, kind: 'ring', color: '#7CF5DD' });
+    return;
+  }
+  if (!best) { toasts.push({ text: 'Tidak ada situs dalam jangkauan scan (470). Mendekatlah.', t: 0, life: 3 }); return; }
+  best.scanned = true;
+  scanCd = CONFIG.SCAN_CD;
+  addLog(best.blurb); // blurb already starts with the name — don't repeat it
+  SFX.scan();
+  particles.push({ x: best.x, y: best.y, r: 10, vr: 260, life: 0.9, max: 0.9, kind: 'ring', color: '#39E6C8' });
+}
+/* ---------- alien encounter: one choice, one-time only ----------
+   Esc is deliberately ignored while the dialog is open: the player must
+   pick A or B. After choosing, the game resumes and the encounter never
+   re-triggers (ALIEN_SITE.done). */
+function alienChoose(choice) {
+  if (!dialog || mode !== 'dialog') return;
+  ALIEN_SITE.done = true;
+  dialog = null;
+  if (choice === 'A') {
+    ship.alienBoost = true;
+    addLog('Zyx tersenyum, inti kapalnya berdenyut hijau. "Manusia yang baik hati... terimalah Mesin Alien: thrust +25%, bahan bakar lebih irit 20%."');
+    SFX.win();
+    burst(ship.x, ship.y, 24, '#B78CFF', 200);
+  } else {
+    const before = ship.fuel;
+    ship.fuel = Math.floor(ship.fuel / 2);
+    addLog('Zyx murka, urat kapalnya membara merah. "Kau tidak sopan, manusia." Energi kapal tersedot — bahan bakar ' + Math.round(before) + ' → ' + Math.round(ship.fuel) + '.');
+    SFX.lose();
+    burst(ship.x, ship.y, 16, '#FF5544', 160);
+  }
+  mode = 'playing';
+}
+function hitBtn(b, p) { return b && p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y && p.y <= b.y + b.h; }
+function nearestCrystal() {
+  let best = null, bd = CONFIG.MINE_RANGE;
+  for (const a of asteroids) {
+    if (a.kind !== 'crystal' || a.hp <= 0) continue;
+    const d = dist(ship.x, ship.y, a.x, a.y) - a.r;
+    if (d < bd) { bd = d; best = a; }
+  }
+  return best;
+}
+function burst(x, y, n, color, speed) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * Math.PI * 2, s = rnd(20, speed || 120);
+    particles.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, r: rnd(1.5, 3.5), life: rnd(0.3, 0.7), max: 0.7, kind: 'dot', color });
+  }
+}
+
+/* ---------- fixed-step update (120 Hz) ---------- */
+function step(dt) {
+  time += dt;
+  if (scanCd > 0) scanCd -= dt;
+  if (ship.invuln > 0) ship.invuln -= dt;
+  // flare zones drift
+  for (const f of FLARE_ZONES) {
+    f.x += f.vx * dt; f.y += f.vy * dt;
+    if (f.x < f.r || f.x > CONFIG.WORLD_W - f.r) f.vx *= -1;
+    if (f.y < f.r || f.y > CONFIG.WORLD_H - f.r) f.vy *= -1;
+  }
+  const cycle = time % 16;
+  const flareBurn = cycle >= 5 && cycle < 11;
+  const flareWarn = cycle >= 0 && cycle < 5;
+  if (flareWarn && !warnPlayed) { warnPlayed = true; SFX.warn(); }
+  if (!flareWarn) warnPlayed = false;
+
+  // --- comet (ambient, visual only — no collision) ---
+  cometTimer -= dt;
+  if (!comet && cometTimer <= 0) {
+    cometTimer = rnd(38, 55);
+    const fromLeft = Math.random() < 0.5;
+    comet = { x: fromLeft ? -200 : CONFIG.WORLD_W + 200, y: rnd(400, CONFIG.WORLD_H - 400),
+      vx: (fromLeft ? 1 : -1) * rnd(240, 320), vy: rnd(-60, 60) };
+  }
+  if (comet) {
+    comet.x += comet.vx * dt; comet.y += comet.vy * dt;
+    if (comet.x < -300 || comet.x > CONFIG.WORLD_W + 300 || comet.y < -300 || comet.y > CONFIG.WORLD_H + 300) comet = null;
+  }
+
+  // --- ship ---
+  const thrusting = (keys['w'] || keys['arrowup']) && ship.fuel > 0 && !ship.docked;
+  const wantBrake = keys['s'] || keys['arrowdown'];
+  const thrustMult = ship.alienBoost ? CONFIG.ALIEN_THRUST_MULT : 1;
+  const fuelMult = ship.alienBoost ? CONFIG.ALIEN_FUEL_MULT : 1;
+  if (ship.docked) {
+    ship.vx = 0; ship.vy = 0;
+    ship.fuel = Math.min(CONFIG.FUEL_MAX, ship.fuel + 25 * dt);
+    ship.hull = Math.min(CONFIG.HULL_MAX, ship.hull + 4 * dt);
+    ship.emergency = 0;
+    if (thrusting) { ship.docked = false; ship.dockedAt = null; ship.vy = -40; }
+  } else {
+    if (keys['a'] || keys['arrowleft']) ship.angle -= CONFIG.ROT_SPEED * dt;
+    if (keys['d'] || keys['arrowright']) ship.angle += CONFIG.ROT_SPEED * dt;
+    if (thrusting) {
+      ship.vx += Math.sin(ship.angle) * CONFIG.THRUST * thrustMult * dt;
+      ship.vy += -Math.cos(ship.angle) * CONFIG.THRUST * thrustMult * dt;
+      ship.fuel = Math.max(0, ship.fuel - CONFIG.FUEL_THRUST * fuelMult * dt);
+      ship.thrusting = true;
+      if (Math.random() < 0.5) {
+        const bx = ship.x - Math.sin(ship.angle) * 26, by = ship.y + Math.cos(ship.angle) * 26;
+        particles.push({ x: bx, y: by, vx: -Math.sin(ship.angle) * 60 + rnd(-15, 15), vy: Math.cos(ship.angle) * 60 + rnd(-15, 15), r: rnd(2, 4), life: 0.3, max: 0.3, kind: 'dot', color: ship.alienBoost ? '#B78CFF' : '#39E6C8' });
+      }
+    } else ship.thrusting = false;
+    const damp = wantBrake ? CONFIG.BRAKE_DAMP : CONFIG.DAMP;
+    const f = Math.exp(-damp * dt);
+    ship.vx *= f; ship.vy *= f;
+    const sp = Math.sqrt(ship.vx * ship.vx + ship.vy * ship.vy);
+    if (sp > CONFIG.MAX_SPEED) { ship.vx *= CONFIG.MAX_SPEED / sp; ship.vy *= CONFIG.MAX_SPEED / sp; }
+    ship.x += ship.vx * dt; ship.y += ship.vy * dt;
+    ship.fuel = Math.max(0, ship.fuel - CONFIG.FUEL_IDLE * fuelMult * dt);
+    if (ship.fuel <= 0) {
+      if (ship.emergency <= 0) { ship.emergency = CONFIG.FUEL_EMERGENCY; addLog('PERINGATAN: bahan bakar habis! Docking dalam 10 detik atau kapal terombang-ambing.'); SFX.warn(); }
+      ship.emergency -= dt;
+      if (ship.emergency <= 0) return gameOver('Bahan bakar habis. Garuda-1 terombang-ambing di kehampaan.');
+    }
+  }
+  ship.x = clamp(ship.x, 30, CONFIG.WORLD_W - 30);
+  ship.y = clamp(ship.y, 30, CONFIG.WORLD_H - 30);
+
+  // --- mining ---
+  const mining = (keys[' '] || mouse.down) && !ship.docked;
+  const target = mining ? nearestCrystal() : null;
+  if (target) {
+    const got = CONFIG.MINE_RATE * dt;
+    ship.kristal = Math.min(999, ship.kristal + got);
+    target.hp -= CONFIG.AST_DRAIN * dt;
+    if (Math.random() < dt * 8) SFX.mine();
+    burst(target.x, target.y, 2, '#39E6C8', 70);
+    if (target.hp <= 0) {
+      burst(target.x, target.y, 16, '#39E6C8', 160);
+      addLog('Asteroid kristal habis ditambang. +10 Kristal terkumpul.');
+      SFX.clink();
+      asteroids.splice(asteroids.indexOf(target), 1);
+    }
+  }
+
+  // --- fuel canisters: pickup +25 fuel, respawn at the same spot after 60 s ---
+  for (const c of fuelCans) {
+    if (c.taken) {
+      c.respawn -= dt;
+      if (c.respawn <= 0) c.taken = false;
+      continue;
+    }
+    if (!ship.docked && dist(ship.x, ship.y, c.x, c.y) < CONFIG.CAN_PICKUP_R + CONFIG.SHIP_R) {
+      c.taken = true; c.respawn = CONFIG.FUEL_CAN_RESPAWN;
+      const before = ship.fuel;
+      ship.fuel = Math.min(CONFIG.FUEL_MAX, ship.fuel + CONFIG.FUEL_CAN_AMOUNT);
+      ship.emergency = 0; // a canister in time cancels the emergency countdown
+      addLog('Tangki bahan bakar ditemukan: +' + Math.round(ship.fuel - before) + ' bahan bakar.');
+      SFX.clink();
+      burst(c.x, c.y, 10, '#FFB020', 120);
+    }
+  }
+
+  // --- alien encounter: once, when the ship drifts close to the alien vessel ---
+  if (!ALIEN_SITE.done && !dialog && !ship.docked && dist(ship.x, ship.y, ALIEN_SITE.x, ALIEN_SITE.y) < CONFIG.ALIEN_TRIGGER_R) {
+    dialog = { kind: 'alien' };
+    mode = 'dialog';
+    SFX.scan();
+    return; // freeze the sim here; the dialog resolves it (alienChoose)
+  }
+
+  // --- asteroids drift + rotate ---
+  for (const a of asteroids) {
+    a.x += a.vx * dt; a.y += a.vy * dt; a.rot += a.vr * dt;
+    if (a.x < a.r) { a.x = a.r; a.vx = Math.abs(a.vx); }
+    if (a.x > CONFIG.WORLD_W - a.r) { a.x = CONFIG.WORLD_W - a.r; a.vx = -Math.abs(a.vx); }
+    if (a.y < a.r) { a.y = a.r; a.vy = Math.abs(a.vy); }
+    if (a.y > CONFIG.WORLD_H - a.r) { a.y = CONFIG.WORLD_H - a.r; a.vy = -Math.abs(a.vy); }
+  }
+
+  // --- collisions: ship vs asteroids (circle) ---
+  if (!ship.docked && ship.invuln <= 0) {
+    for (const a of asteroids) {
+      let d = dist(ship.x, ship.y, a.x, a.y);
+      const minD = a.r + CONFIG.SHIP_R;
+      if (d < minD) {
+        let nx, ny;
+        if (d < 0.01) { nx = 1; ny = 0; d = 0.01; } else { nx = (ship.x - a.x) / d; ny = (ship.y - a.y) / d; }
+        ship.x = a.x + nx * minD; ship.y = a.y + ny * minD;
+        const vn = ship.vx * nx + ship.vy * ny;
+        if (vn < 0) { ship.vx -= 1.5 * vn * nx; ship.vy -= 1.5 * vn * ny; }
+        ship.vx += nx * 60; ship.vy += ny * 60;
+        ship.hull -= CONFIG.AST_DAMAGE;
+        ship.invuln = 0.7; shake = 0.4; hitStop = 0.06;
+        burst(ship.x, ship.y, 10, '#FFB020', 140);
+        SFX.hit();
+        addLog('Tabrakan asteroid! Hull -' + CONFIG.AST_DAMAGE + '.');
+        if (ship.hull <= 0) { ship.hull = 0; return gameOver('Garuda-1 hancur menabrak asteroid.'); }
+        break;
+      }
+    }
+  }
+  // --- collisions: ship vs sites (solid, soft push-out, no damage) ---
+  for (const s of SITES) {
+    const d = dist(ship.x, ship.y, s.x, s.y);
+    const minD = s.r + CONFIG.SHIP_R - 6;
+    if (d < minD && d > 0.01) {
+      const nx = (ship.x - s.x) / d, ny = (ship.y - s.y) / d;
+      ship.x = s.x + nx * minD; ship.y = s.y + ny * minD;
+      const vn = ship.vx * nx + ship.vy * ny;
+      if (vn < 0) { ship.vx -= vn * nx; ship.vy -= vn * ny; }
+    }
+  }
+  // --- flare damage ---
+  if (flareBurn && !ship.docked) {
+    for (const fl of FLARE_ZONES) {
+      if (dist(ship.x, ship.y, fl.x, fl.y) < fl.r) {
+        ship.hull -= CONFIG.FLARE_DPS * dt;
+        if (Math.random() < dt * 4) burst(ship.x, ship.y, 1, '#FF7A1A', 90);
+        if (ship.hull <= 0) { ship.hull = 0; return gameOver('Garuda-1 hangus diterpa suar surya.'); }
+        break;
+      }
+    }
+  }
+  // --- docking: ANY site can dock + refuel (fuel 25/s, hull 4/s while docked).
+  // Dock range is site radius + 55: the ship collides at r+12, so r+55 is
+  // reachable at every site. Only docking at HOME completes the win.
+  const spd = Math.sqrt(ship.vx * ship.vx + ship.vy * ship.vy);
+  if (!ship.docked) {
+    for (const s of SITES) {
+      const dh = dist(ship.x, ship.y, s.x, s.y);
+      if (dh < s.r + 55 && spd < CONFIG.DOCK_SPEED) {
+        ship.docked = true; ship.dockedAt = s.id; ship.vx = 0; ship.vy = 0;
+        SFX.dock();
+        if (s.id === 'home') {
+          if (objectivesDone()) return gameWin();
+          addLog('Docking di Stasiun Garuda. Bahan bakar & hull terisi.');
+        } else {
+          addLog('Docking di ' + s.name + '. Bahan bakar & hull terisi.');
+        }
+        break;
+      }
+    }
+  }
+  // --- particles ---
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.life -= dt;
+    if (p.life <= 0) { particles.splice(i, 1); continue; }
+    if (p.kind === 'dot') { p.x += (p.vx || 0) * dt; p.y += (p.vy || 0) * dt; }
+    else if (p.kind === 'ring') { p.r += (p.vr || 200) * dt; }
+  }
+  for (let i = toasts.length - 1; i >= 0; i--) {
+    toasts[i].t += dt;
+    if (toasts[i].t > toasts[i].life) toasts.splice(i, 1);
+  }
+  // --- fog-of-war trail ---
+  visitTimer -= dt;
+  if (visitTimer <= 0) {
+    visitTimer = 1.5;
+    visited.push({ x: ship.x, y: ship.y });
+    if (visited.length > 220) visited.shift();
+  }
+  // --- camera (lerped follow) ---
+  const tx = clamp(ship.x - VW / 2, 0, CONFIG.WORLD_W - VW);
+  const ty = clamp(ship.y - VH / 2, 0, CONFIG.WORLD_H - VH);
+  cam.x += (tx - cam.x) * Math.min(1, 5 * dt);
+  cam.y += (ty - cam.y) * Math.min(1, 5 * dt);
+  if (shake > 0) shake -= dt;
+  if (hitStop > 0) hitStop -= dt;
+}
+function gameOver(reason) {
+  mode = 'over';
+  window.__GARUDA__.lastEnd = { result: 'lose', reason, time, kristal: Math.floor(ship.kristal), scanned: scannedCount() };
+  SFX.lose();
+}
+function gameWin() {
+  mode = 'win';
+  window.__GARUDA__.lastEnd = { result: 'win', reason: 'Sektor terpetakan!', time, kristal: Math.floor(ship.kristal), scanned: scannedCount() };
+  SFX.win();
+  burst(ship.x, ship.y, 40, '#FFC94D', 260);
+}
+
+/* ---------- rendering ---------- */
+const stars = [];
+for (let i = 0; i < 220; i++) stars.push({ x: Math.random() * CONFIG.WORLD_W, y: Math.random() * CONFIG.WORLD_H, r: rnd(0.6, 1.8), tw: rnd(0, Math.PI * 2) });
+// far starfield (slowest parallax) + near dust (fastest parallax) — screen-space fields
+const farStars = [];
+for (let i = 0; i < 130; i++) farStars.push({ x: rnd(0, VW + 80), y: rnd(0, VH + 80), r: rnd(0.6, 1.4), tw: rnd(0, Math.PI * 2), hero: false });
+// hero stars: brighter, crisp 4-point sparkles so the star layer reads sharp, not mushy
+for (let i = 0; i < 36; i++) farStars.push({ x: rnd(0, VW + 80), y: rnd(0, VH + 80), r: rnd(1.6, 2.4), tw: rnd(0, Math.PI * 2), hero: true });
+const dust = [];
+for (let i = 0; i < 70; i++) dust.push({ x: rnd(0, VW + 80), y: rnd(0, VH + 80), vx: rnd(-12, 12), vy: rnd(-8, 8), r: rnd(0.8, 2.2), a: rnd(0.15, 0.45), teal: Math.random() < 0.4 });
+
+function drawSpriteCentered(img, x, y, w, h, rot) {
+  ctx.save();
+  ctx.translate(x, y);
+  if (rot) ctx.rotate(rot);
+  ctx.drawImage(img, -w / 2, -h / 2, w, h);
+  ctx.restore();
+}
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+}
+function bar(x, y, w, h, frac, color, bg) {
+  ctx.fillStyle = bg || 'rgba(255,255,255,0.14)';
+  roundRect(x, y, w, h, 3); ctx.fill();
+  ctx.fillStyle = color;
+  if (frac > 0) { roundRect(x, y, w * clamp(frac, 0, 1), h, 3); ctx.fill(); }
+}
+function drawVignette() {
+  const g = ctx.createRadialGradient(VW / 2, VH / 2, VH * 0.42, VW / 2, VH / 2, VW * 0.62);
+  g.addColorStop(0, 'rgba(2,4,12,0)');
+  g.addColorStop(1, 'rgba(2,4,12,0.26)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, VW, VH);
+}
+/* ---------- world labels: never under HUD panels, never off-screen ---------- */
+const HUD_RECTS = [
+  { x: 0, y: 0, w: 330, h: 196 },        // top-left resource panel + mission line + emergency line
+  { x: VW - 192, y: 0, w: 192, h: 162 }, // minimap + caption
+  { x: 0, y: 498, w: VW, h: 42 }         // bottom strip: toasts / hint / DOM buttons
+];
+function toScreen(wx, wy) {
+  return { x: (wx - cam.x - VW / 2) * zoomCur + VW / 2, y: (wy - cam.y - VH / 2) * zoomCur + VH / 2 };
+}
+function fromScreen(sx, sy) {
+  return { x: (sx - VW / 2) / zoomCur + cam.x + VW / 2, y: (sy - VH / 2) / zoomCur + cam.y + VH / 2 };
+}
+function hudRects() {
+  // the DOCKED badge (centered, y=200) is a HUD element while docked — world
+  // labels must keep clear of it, like the other HUD panels
+  if (ship.docked) return HUD_RECTS.concat([{ x: 140, y: 186, w: 680, h: 28 }]);
+  return HUD_RECTS;
+}
+function labelHitsHUD(sx, sy, lw) {
+  const x0 = sx - lw / 2 - 3, y0 = sy - 12, w = lw + 6, h = 16;
+  for (const r of hudRects()) {
+    if (x0 < r.x + r.w && x0 + w > r.x && y0 < r.y + r.h && y0 + h > r.y) return true;
+  }
+  return false;
+}
+function placeLabel(wx, wyBelow, wyAbove, text) {
+  // returns world coords to draw the label at, or null if no readable spot exists
+  ctx.font = 'bold 13px system-ui, sans-serif';
+  const lw = ctx.measureText(text).width * zoomCur;
+  // the site itself must be at least partly on-screen: without this, every
+  // off-screen site's label clamps to the same screen edge and they pile up
+  const r = Math.max(0, (wyBelow - wyAbove) / 2 - 22);
+  const center = toScreen(wx, (wyBelow + wyAbove) / 2);
+  if (Math.abs(center.x - VW / 2) > VW / 2 + r + 20 || Math.abs(center.y - VH / 2) > VH / 2 + r + 20) return null;
+  const cands = [toScreen(wx, wyBelow), toScreen(wx, wyAbove)];
+  for (let i = 0; i < cands.length; i++) {
+    const c = cands[i];
+    if (c.x - lw / 2 > 6 && c.x + lw / 2 < VW - 6 && c.y > 10 && c.y < VH - 6 && !labelHitsHUD(c.x, c.y, lw)) {
+      return { x: wx, y: i === 0 ? wyBelow : wyAbove };
+    }
+  }
+  // fallback: clamp the below-anchor into view, then push it out of any HUD rect
+  let sx = clamp(cands[0].x, lw / 2 + 8, VW - lw / 2 - 8);
+  let sy = clamp(cands[0].y, 14, VH - 8);
+  for (const r of hudRects()) {
+    if (sx - lw / 2 - 3 < r.x + r.w && sx + lw / 2 + 3 > r.x && sy - 12 < r.y + r.h && sy + 4 > r.y) {
+      sy = r.y + r.h + 14;
+    }
+  }
+  if (sy > VH - 8 || sy < 10) return null;
+  return fromScreen(sx, sy);
+}
+function drawWorldLabel(text, wx, wyBelow, wyAbove, color) {
+  const pos = placeLabel(wx, wyBelow, wyAbove, text);
+  if (!pos) return;
+  ctx.font = 'bold 13px system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillStyle = color;
+  ctx.fillText(text, pos.x, pos.y);
+}
+function drawWorld() {
+  // nebula parallax background
+  const nb = IMGS.nebula;
+  if (nb.complete && nb.naturalWidth) {
+    // mirror-tiled so shared edges match (no visible seam)
+    const ox = -((cam.x * 0.25) % 1600), oy = -((cam.y * 0.25) % 900);
+    for (let ix = -1; ix <= 1; ix++) for (let iy = -1; iy <= 1; iy++) {
+      const fx = (ix % 2 !== 0), fy = (iy % 2 !== 0);
+      const tx = ox + ix * 1600, ty = oy + iy * 900;
+      ctx.save();
+      ctx.translate(tx + (fx ? 1600 : 0), ty + (fy ? 900 : 0));
+      ctx.scale(fx ? -1 : 1, fy ? -1 : 1);
+      ctx.drawImage(nb, 0, 0, 1600, 900);
+      ctx.restore();
+    }
+  } else { ctx.fillStyle = '#070b1e'; ctx.fillRect(0, 0, VW, VH); }
+  // far starfield — slowest parallax layer (0.08x camera), dim + tiny
+  for (const s of farStars) {
+    const sx = wrap(s.x - cam.x * 0.08, VW + 80) - 40;
+    const sy = wrap(s.y - cam.y * 0.08, VH + 80) - 40;
+    ctx.globalAlpha = (s.hero ? 0.55 : 0.25) + 0.3 * Math.sin(time * 1.2 + s.tw);
+    ctx.fillStyle = '#BFD0FF';
+    if (s.hero) {
+      ctx.fillRect(sx - s.r * 2.2, sy - 0.5, s.r * 4.4, 1);
+      ctx.fillRect(sx - 0.5, sy - s.r * 2.2, 1, s.r * 4.4);
+      ctx.fillRect(sx - s.r / 2, sy - s.r / 2, s.r, s.r);
+    } else {
+      ctx.fillRect(sx, sy, s.r, s.r);
+    }
+  }
+  ctx.globalAlpha = 1;
+  ctx.save();
+  ctx.translate(-cam.x, -cam.y);
+  // stars (world-locked, twinkle)
+  for (const s of stars) {
+    const sx = s.x - cam.x, sy = s.y - cam.y;
+    if (sx < -80 || sx > VW + 80 || sy < -80 || sy > VH + 80) continue;
+    ctx.globalAlpha = 0.35 + 0.35 * Math.sin(time * 1.5 + s.tw);
+    ctx.fillStyle = '#CFE0FF';
+    ctx.fillRect(s.x, s.y, s.r, s.r);
+  }
+  ctx.globalAlpha = 1;
+  const cycle = time % 16;
+  const flareBurn = cycle >= 5 && cycle < 11, flareWarn = cycle >= 0 && cycle < 5;
+  // flare zones (telegraph: dashed warning ring, then burning fill)
+  for (const fl of FLARE_ZONES) {
+    if (flareWarn) {
+      ctx.save();
+      ctx.strokeStyle = 'rgba(255,122,26,0.85)'; ctx.lineWidth = 3;
+      ctx.setLineDash([14, 10]); ctx.lineDashOffset = -time * 30;
+      ctx.beginPath(); ctx.arc(fl.x, fl.y, fl.r, 0, Math.PI * 2); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = 'rgba(255,122,26,0.06)';
+      ctx.beginPath(); ctx.arc(fl.x, fl.y, fl.r, 0, Math.PI * 2); ctx.fill();
+      ctx.restore();
+    } else if (flareBurn) {
+      const g = ctx.createRadialGradient(fl.x, fl.y, fl.r * 0.2, fl.x, fl.y, fl.r);
+      g.addColorStop(0, 'rgba(255,122,26,0.34)'); g.addColorStop(1, 'rgba(255,122,26,0.05)');
+      ctx.fillStyle = g;
+      ctx.beginPath(); ctx.arc(fl.x, fl.y, fl.r, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = 'rgba(255,180,80,0.9)'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(fl.x, fl.y, fl.r, 0, Math.PI * 2); ctx.stroke();
+    }
+  }
+  // sites: planets + stations
+  for (const s of SITES) {
+    const img = IMGS[s.img];
+    const size = s.r * 2 * 1.35;
+    // drop shadow (depth cue) + atmosphere glow (lighting)
+    ctx.fillStyle = 'rgba(0,0,0,0.35)';
+    ctx.beginPath(); ctx.ellipse(s.x + 10, s.y + 14, s.r * 0.85, s.r * 0.45, 0, 0, Math.PI * 2); ctx.fill();
+    const glowCol = s.id === 'home' ? '124,255,155' : s.id === 'sangkuriang' ? '57,230,200' : s.id === 'dewisri' ? '159,216,255' : s.id === 'bromo9' ? '255,122,26' : '255,80,80';
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    const ag = ctx.createRadialGradient(s.x, s.y, s.r * 0.5, s.x, s.y, s.r * 1.45);
+    ag.addColorStop(0, 'rgba(' + glowCol + ',0.13)');
+    ag.addColorStop(1, 'rgba(' + glowCol + ',0)');
+    ctx.fillStyle = ag;
+    ctx.beginPath(); ctx.arc(s.x, s.y, s.r * 1.45, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+    if (s.kind === 'derelict') {
+      ctx.save(); ctx.globalAlpha = 0.6;
+      if (img.complete) drawSpriteCentered(img, s.x, s.y, size, size, 0);
+      ctx.restore();
+      ctx.fillStyle = (Math.floor(time * 2) % 2 === 0) ? '#FF4444' : '#881111';
+      ctx.beginPath(); ctx.arc(s.x - s.r * 0.5, s.y - s.r * 0.4, 5, 0, Math.PI * 2); ctx.fill();
+    } else if (img.complete) {
+      drawSpriteCentered(img, s.x, s.y, size, size, 0);
+    }
+    // unscanned pulse ring + label
+    if (s.id !== 'home' && !s.scanned) {
+      const pr = s.r + 14 + 6 * Math.sin(time * 2.5);
+      ctx.strokeStyle = 'rgba(57,230,200,0.75)'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(s.x, s.y, pr, 0, Math.PI * 2); ctx.stroke();
+    }
+    ctx.font = 'bold 13px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    drawWorldLabel(s.name + (s.id !== 'home' ? (s.scanned ? ' ✓' : '  ?') : ''),
+      s.x, s.y + s.r + 22, s.y - s.r - 22,
+      s.id === 'home' ? '#7CFF9B' : (s.scanned ? '#9FB4D8' : '#FFC94D'));
+  }
+  // anomalies: optional discoveries (scannable, +5 Kristal, not required for the win)
+  for (const an of ANOMALIES) {
+    const img = IMGS[an.img];
+    if (!img.complete) continue;
+    const w = an.img === 'satellite' ? 170 : an.img === 'cargo' ? 150 : 110;
+    const h = w * (img.naturalHeight / img.naturalWidth);
+    ctx.fillStyle = 'rgba(0,0,0,0.32)';
+    ctx.beginPath(); ctx.ellipse(an.x + 6, an.y + 9, w * 0.42, h * 0.28, 0, 0, Math.PI * 2); ctx.fill();
+    drawSpriteCentered(img, an.x, an.y, w, h, an.rot);
+    if (!an.scanned) {
+      const pr = Math.max(w, h) / 2 + 12 + 5 * Math.sin(time * 2.5);
+      ctx.strokeStyle = 'rgba(124,245,221,0.75)'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(an.x, an.y, pr, 0, Math.PI * 2); ctx.stroke();
+    }
+    drawWorldLabel(an.name + (an.scanned ? ' ✓' : '  ?'), an.x,
+      an.y + Math.max(w, h) / 2 + 22, an.y - Math.max(w, h) / 2 - 22,
+      an.scanned ? '#9FB4D8' : '#7CF5DD');
+  }
+  // alien encounter site: violet bio-crystal vessel (clearly alien, not an asteroid)
+  {
+    const a = ALIEN_SITE;
+    const img = IMGS.alien;
+    ctx.fillStyle = 'rgba(0,0,0,0.35)';
+    ctx.beginPath(); ctx.ellipse(a.x + 10, a.y + 14, 95, 50, 0, 0, Math.PI * 2); ctx.fill();
+    if (!a.done) {
+      const pr = 150 + 8 * Math.sin(time * 2);
+      ctx.strokeStyle = 'rgba(183,140,255,0.8)'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(a.x, a.y, pr, 0, Math.PI * 2); ctx.stroke();
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      const ag = ctx.createRadialGradient(a.x, a.y, 40, a.x, a.y, 200);
+      ag.addColorStop(0, 'rgba(183,140,255,0.14)');
+      ag.addColorStop(1, 'rgba(183,140,255,0)');
+      ctx.fillStyle = ag;
+      ctx.beginPath(); ctx.arc(a.x, a.y, 200, 0, Math.PI * 2); ctx.fill();
+      ctx.restore();
+    }
+    if (img.complete) drawSpriteCentered(img, a.x, a.y, 220, 206, 0);
+    drawWorldLabel(a.done ? 'Kapal Asing ✓' : 'Kapal Asing ?', a.x, a.y + 130, a.y - 130, a.done ? '#9FB4D8' : '#B78CFF');
+  }
+  // fuel canisters: pickup +25 fuel, respawn after 60 s
+  for (const c of fuelCans) {
+    if (c.taken) continue;
+    const bob = Math.sin(time * 2 + c.bob) * 3;
+    const img = IMGS.fuelCan;
+    const pulse = 0.5 + 0.3 * Math.sin(time * 3 + c.bob);
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    const cg = ctx.createRadialGradient(c.x, c.y + bob, 4, c.x, c.y + bob, 64);
+    cg.addColorStop(0, 'rgba(255,176,32,' + (0.20 * pulse + 0.08).toFixed(2) + ')');
+    cg.addColorStop(1, 'rgba(255,176,32,0)');
+    ctx.fillStyle = cg;
+    ctx.beginPath(); ctx.arc(c.x, c.y + bob, 64, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+    ctx.strokeStyle = 'rgba(255,176,32,' + pulse.toFixed(2) + ')';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.arc(c.x, c.y + bob, 34, 0, Math.PI * 2); ctx.stroke();
+    if (img.complete) drawSpriteCentered(img, c.x, c.y + bob, 52, 52, 0);
+  }
+  // mystery quest clues: cyan "?" beacons, collect with E
+  for (const c of CLUES) {
+    if (c.taken) continue;
+    const bob = Math.sin(time * 2 + c.x) * 3;
+    const pulse = 0.5 + 0.3 * Math.sin(time * 3 + c.x);
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    const cg = ctx.createRadialGradient(c.x, c.y + bob, 4, c.x, c.y + bob, 56);
+    cg.addColorStop(0, 'rgba(124,245,221,' + (0.20 * pulse + 0.08).toFixed(2) + ')');
+    cg.addColorStop(1, 'rgba(124,245,221,0)');
+    ctx.fillStyle = cg;
+    ctx.beginPath(); ctx.arc(c.x, c.y + bob, 56, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+    ctx.strokeStyle = 'rgba(124,245,221,' + pulse.toFixed(2) + ')';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.arc(c.x, c.y + bob, 30, 0, Math.PI * 2); ctx.stroke();
+    const cimg = IMGS.clue;
+    if (cimg.complete) drawSpriteCentered(cimg, c.x, c.y + bob, 56, 56, 0);
+    drawWorldLabel('Clue ?', c.x, c.y + 52, c.y - 52, '#7CF5DD');
+  }
+  // comet (ambient, visual only — no collision)
+  if (comet) {
+    for (let i = 14; i >= 0; i--) {
+      const tx = comet.x - comet.vx * i * 0.045, ty = comet.y - comet.vy * i * 0.045;
+      ctx.globalAlpha = (1 - i / 15) * 0.8;
+      ctx.fillStyle = i === 0 ? '#FFFFFF' : '#BFE9FF';
+      ctx.beginPath(); ctx.arc(tx, ty, i === 0 ? 4 : Math.max(1, 3 - i * 0.12), 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+  // asteroids
+  for (const a of asteroids) {
+    const img = IMGS[a.img];
+    if (!img.complete) continue;
+    const d = a.r * 2 * 1.15;
+    // drop shadow (depth cue)
+    ctx.fillStyle = 'rgba(0,0,0,0.32)';
+    ctx.beginPath(); ctx.ellipse(a.x + 6, a.y + 9, a.r * 0.9, a.r * 0.5, 0, 0, Math.PI * 2); ctx.fill();
+    drawSpriteCentered(img, a.x, a.y, d, d, a.rot);
+    if (a.kind === 'crystal') {
+      const pulse = 0.5 + 0.3 * Math.sin(time * 3 + a.x);
+      ctx.strokeStyle = 'rgba(57,230,200,' + pulse.toFixed(2) + ')';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.arc(a.x, a.y, a.r + 4, 0, Math.PI * 2); ctx.stroke();
+      // hp pips when damaged
+      if (a.hp < a.maxHp) bar(a.x - 18, a.y - a.r - 12, 36, 5, a.hp / a.maxHp, '#39E6C8');
+      // glint sparkles on crystal facets (lighting)
+      for (let gi = 0; gi < 2; gi++) {
+        const ga = a.rot + gi * 2.4 + 0.7;
+        const gx = a.x + Math.cos(ga) * a.r * 0.45, gy = a.y + Math.sin(ga) * a.r * 0.45;
+        ctx.globalAlpha = 0.4 + 0.6 * Math.abs(Math.sin(time * 3.5 + a.x + gi * 2));
+        ctx.fillStyle = '#D8FFF5';
+        ctx.beginPath(); ctx.arc(gx, gy, 2, 0, Math.PI * 2); ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+    }
+  }
+  // ship (centered exactly on physics position — never floating)
+  if (ship.invuln <= 0 || Math.floor(time * 14) % 2 === 0) {
+    // drop shadow under the ship (depth cue)
+    ctx.save();
+    ctx.translate(ship.x + 8, ship.y + 10);
+    ctx.rotate(ship.angle);
+    ctx.fillStyle = 'rgba(0,0,0,0.35)';
+    ctx.beginPath(); ctx.ellipse(0, 0, 26, 13, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+    const simg = IMGS.ship;
+    if (simg.complete) {
+      // banking: slight roll + squash into turns (render-only; collision untouched)
+      const sq = 1 - Math.abs(bankCur) * 0.35;
+      ctx.save();
+      ctx.translate(ship.x, ship.y);
+      ctx.rotate(ship.angle + bankCur);
+      ctx.scale(sq, 1);
+      ctx.drawImage(simg, -31, -36, 62, 72);
+      ctx.restore();
+    }
+    // soft engine glow (lighting, additive) — violet + stronger when the alien engine is installed
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    const glowCol = ship.alienBoost ? '183,140,255' : '57,230,200';
+    const glowR = ship.alienBoost ? 150 : 120;
+    const sg = ctx.createRadialGradient(ship.x, ship.y, 8, ship.x, ship.y, glowR);
+    sg.addColorStop(0, 'rgba(' + glowCol + ',' + (ship.alienBoost ? '0.30' : '0.16') + ')');
+    sg.addColorStop(1, 'rgba(' + glowCol + ',0)');
+    ctx.fillStyle = sg;
+    ctx.beginPath(); ctx.arc(ship.x, ship.y, glowR, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+    if (ship.thrusting) {
+      const fx = ship.x - Math.sin(ship.angle) * 34, fy = ship.y + Math.cos(ship.angle) * 34;
+      const fl = 16 + Math.random() * 10;
+      ctx.fillStyle = ship.alienBoost ? 'rgba(183,140,255,0.9)' : 'rgba(57,230,200,0.85)';
+      ctx.beginPath();
+      ctx.moveTo(fx - Math.cos(ship.angle) * 7, fy - Math.sin(ship.angle) * 7);
+      ctx.lineTo(fx + Math.sin(ship.angle) * fl, fy - Math.cos(ship.angle) * fl);
+      ctx.lineTo(fx + Math.cos(ship.angle) * 7, fy + Math.sin(ship.angle) * 7);
+      ctx.closePath(); ctx.fill();
+    }
+  }
+  // mining laser
+  const mining = (keys[' '] || mouse.down) && mode === 'playing' && !ship.docked;
+  const target = mining ? nearestCrystal() : null;
+  if (target) {
+    const nx = ship.x + Math.sin(ship.angle) * 30, ny = ship.y - Math.cos(ship.angle) * 30;
+    ctx.strokeStyle = 'rgba(57,230,200,0.9)'; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.moveTo(nx, ny); ctx.lineTo(target.x, target.y); ctx.stroke();
+    ctx.strokeStyle = 'rgba(255,255,255,0.85)'; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(nx, ny); ctx.lineTo(target.x, target.y); ctx.stroke();
+    ctx.fillStyle = '#BFFFF2';
+    ctx.beginPath(); ctx.arc(target.x, target.y, 5 + Math.random() * 3, 0, Math.PI * 2); ctx.fill();
+  }
+  // particles
+  for (const p of particles) {
+    const a = clamp(p.life / p.max, 0, 1);
+    if (p.kind === 'dot') {
+      ctx.globalAlpha = a; ctx.fillStyle = p.color;
+      ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2); ctx.fill();
+    } else if (p.kind === 'ring') {
+      ctx.globalAlpha = a; ctx.strokeStyle = p.color; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2); ctx.stroke();
+    }
+  }
+  ctx.globalAlpha = 1;
+  // near dust — fastest parallax layer (1.35x camera), drifts in front of the ship
+  for (const d of dust) {
+    const sx = wrap(d.x - cam.x * 1.35 + time * d.vx, VW + 80) - 40 + cam.x;
+    const sy = wrap(d.y - cam.y * 1.35 + time * d.vy, VH + 80) - 40 + cam.y;
+    ctx.globalAlpha = d.a;
+    ctx.fillStyle = d.teal ? '#7CF5DD' : '#E8EEFF';
+    ctx.beginPath(); ctx.arc(sx, sy, d.r, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  ctx.restore();
+}
+function drawMinimap() {
+  const MW = 168, MH = 128, mx = VW - MW - 12, my = 12;
+  const sx = MW / CONFIG.WORLD_W, sy = MH / CONFIG.WORLD_H;
+  ctx.fillStyle = 'rgba(6,10,26,0.85)';
+  roundRect(mx, my, MW, MH, 8); ctx.fill();
+  ctx.strokeStyle = '#3a5a8c'; ctx.lineWidth = 1;
+  roundRect(mx, my, MW, MH, 8); ctx.stroke();
+  // fog-of-war: unexplored stays dark, visited areas revealed
+  ctx.save();
+  roundRect(mx, my, MW, MH, 8); ctx.clip();
+  ctx.fillStyle = 'rgba(120,90,200,0.10)';
+  ctx.fillRect(mx, my, MW, MH);
+  for (const v of visited) {
+    const g = ctx.createRadialGradient(mx + v.x * sx, my + v.y * sy, 2, mx + v.x * sx, my + v.y * sy, 26);
+    g.addColorStop(0, 'rgba(140,170,255,0.30)'); g.addColorStop(1, 'rgba(140,170,255,0)');
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.arc(mx + v.x * sx, my + v.y * sy, 26, 0, Math.PI * 2); ctx.fill();
+  }
+  for (const s of SITES) {
+    ctx.fillStyle = s.id === 'home' ? '#7CFF9B' : (s.scanned ? '#9FB4D8' : '#FFC94D');
+    ctx.beginPath(); ctx.arc(mx + s.x * sx, my + s.y * sy, s.id === 'home' ? 4 : 3, 0, Math.PI * 2); ctx.fill();
+  }
+  for (const an of ANOMALIES) {
+    ctx.fillStyle = an.scanned ? '#9FB4D8' : '#7CF5DD';
+    ctx.beginPath(); ctx.arc(mx + an.x * sx, my + an.y * sy, 2.5, 0, Math.PI * 2); ctx.fill();
+  }
+  for (const c of fuelCans) {
+    if (c.taken) continue;
+    ctx.fillStyle = '#FFB020';
+    const cx = mx + c.x * sx, cy = my + c.y * sy;
+    ctx.beginPath(); ctx.moveTo(cx, cy - 4); ctx.lineTo(cx + 4, cy); ctx.lineTo(cx, cy + 4); ctx.lineTo(cx - 4, cy); ctx.closePath(); ctx.fill();
+  }
+  // mystery quest clues: cyan diamonds (taken ones vanish)
+  for (const c of CLUES) {
+    if (c.taken) continue;
+    ctx.fillStyle = '#7CF5DD';
+    const cx = mx + c.x * sx, cy = my + c.y * sy;
+    ctx.beginPath(); ctx.moveTo(cx, cy - 4); ctx.lineTo(cx + 4, cy); ctx.lineTo(cx, cy + 4); ctx.lineTo(cx - 4, cy); ctx.closePath(); ctx.fill();
+  }
+  // alien vessel: violet dot until the encounter is resolved
+  if (!ALIEN_SITE.done) {
+    ctx.fillStyle = '#B78CFF';
+    ctx.beginPath(); ctx.arc(mx + ALIEN_SITE.x * sx, my + ALIEN_SITE.y * sy, 3, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.fillStyle = '#FFC94D';
+  ctx.beginPath(); ctx.arc(mx + ship.x * sx, my + ship.y * sy, 3.5, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = '#fff'; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.arc(mx + ship.x * sx, my + ship.y * sy, 5.5, 0, Math.PI * 2); ctx.stroke();
+  ctx.restore();
+  ctx.font = 'bold 11px system-ui, sans-serif'; ctx.textAlign = 'left'; ctx.fillStyle = '#9FB4D8';
+  ctx.fillText('PETA SEKTOR  (M)', mx + 6, my + MH + 14);
+}
+function drawHUD() {
+  // top-left panel: resources + objectives + mystery quest
+  ctx.fillStyle = 'rgba(6,10,26,0.82)';
+  roundRect(12, 12, 300, 128, 10); ctx.fill();
+  ctx.strokeStyle = '#3a5a8c'; ctx.lineWidth = 1;
+  roundRect(12, 12, 300, 128, 10); ctx.stroke();
+  ctx.textAlign = 'left';
+  ctx.font = 'bold 15px system-ui, sans-serif'; ctx.fillStyle = '#FFC94D';
+  ctx.fillText('◆ Kristal  ' + Math.floor(ship.kristal) + ' / ' + CONFIG.WIN_KRISTAL, 24, 36);
+  ctx.font = '13px system-ui, sans-serif'; ctx.fillStyle = '#EAF2FF';
+  ctx.fillText('Bahan Bakar', 24, 60);
+  bar(110, 49, 180, 11, ship.fuel / CONFIG.FUEL_MAX, ship.fuel < 25 ? '#FF5544' : '#39A7E6');
+  ctx.fillText('Hull', 24, 82);
+  bar(110, 71, 180, 11, ship.hull / CONFIG.HULL_MAX, ship.hull < 30 ? '#FF5544' : '#7CFF9B');
+  ctx.fillStyle = '#9FB4D8';
+  ctx.fillText('Scan: ' + scannedCount() + ' / 4   •   Log: ' + logEntries.length + ' entri', 24, 106);
+  ctx.fillStyle = '#7CF5DD';
+  ctx.fillText('Clue: ' + clueCount() + ' / 5' + (ship.alienBoost ? '   •   ✦ Mesin Alien' : ''), 24, 124);
+  // objective line
+  ctx.font = 'bold 13px system-ui, sans-serif';
+  ctx.fillStyle = objectivesDone() ? '#7CFF9B' : '#FFC94D';
+  ctx.fillText(objectivesDone() ? '✓ Semua target selesai — DOCKING di Stasiun Garuda!' : 'Misi: scan 4 situs, tambang 60 Kristal, lalu docking di Stasiun Garuda.', 12, 156);
+  // refuel hint: any site can dock + refuel (only home wins)
+  ctx.font = '11px system-ui, sans-serif'; ctx.fillStyle = '#9FB4D8';
+  ctx.fillText('Docking di situs mana pun mengisi bahan bakar.', 12, 172);
+  // fuel emergency
+  if (ship.emergency > 0) {
+    ctx.font = 'bold 16px system-ui, sans-serif'; ctx.textAlign = 'center';
+    ctx.fillStyle = Math.floor(time * 4) % 2 ? '#FF5544' : '#FFC94D';
+    ctx.fillText('⚠ BAHAN BAKAR HABIS — DOCKING DALAM ' + Math.ceil(ship.emergency) + ' DETIK!', VW / 2, 184);
+    ctx.textAlign = 'left';
+  }
+  if (ship.docked) {
+    const ds = SITES.find(s => s.id === ship.dockedAt);
+    ctx.font = 'bold 14px system-ui, sans-serif'; ctx.fillStyle = '#7CFF9B'; ctx.textAlign = 'center';
+    // y=200: clear of the toast stack (y 396-516), the mission/hint lines
+    // (156/172) and the emergency line (184, which never shows while docked)
+    ctx.fillText('⬢ DOCKED — ' + (ds ? ds.name : 'Stasiun Garuda') + ': mengisi bahan bakar & memperbaiki hull (W = lepas landas)', VW / 2, 200);
+    ctx.textAlign = 'left';
+  }
+  // toasts (suppressed while the big map is open — its footer carries the hint)
+  if (!showMap) {
+    ctx.font = '13px system-ui, sans-serif';
+    let ty = VH - 24;
+    for (let i = toasts.length - 1; i >= 0; i--) {
+      const t = toasts[i];
+      ctx.globalAlpha = clamp((t.life - t.t) / 1.2, 0, 1);
+      ctx.fillStyle = '#EAF2FF';
+      // wrap to TOAST_MAXW so long lines never run under the bottom-right
+      // DOM buttons; the full text lives in the Log panel (max 2 lines shown)
+      const lines = wrapLines('› ' + t.text, TOAST_MAXW).slice(0, 2);
+      for (let li = lines.length - 1; li >= 0; li--) { ctx.fillText(lines[li], 16, ty); ty -= 20; }
+    }
+    ctx.globalAlpha = 1;
+  }
+  // controls hint — hidden while any toast is visible, so the two lines never share the bottom strip
+  if (toasts.length === 0 && !showMap) {
+    ctx.font = '12px system-ui, sans-serif'; ctx.fillStyle = 'rgba(159,180,216,0.85)';
+    ctx.fillText('W thrust • A/D putar • S rem • Spasi/klik tambang • E scan • M peta • L log • P jeda', 12, VH - 8);
+  }
+  drawMinimap();
+}
+function drawLogPanel() {
+  ctx.fillStyle = 'rgba(4,8,20,0.88)';
+  roundRect(180, 70, 600, 400, 12); ctx.fill();
+  ctx.strokeStyle = '#3a5a8c'; ctx.lineWidth = 1.5;
+  roundRect(180, 70, 600, 400, 12); ctx.stroke();
+  ctx.textAlign = 'left';
+  ctx.font = 'bold 18px system-ui, sans-serif'; ctx.fillStyle = '#FFC94D';
+  ctx.fillText('📖 LOG KAPTEN — Garuda-1', 204, 104);
+  ctx.font = '13px system-ui, sans-serif'; ctx.fillStyle = '#EAF2FF';
+  let y = 132;
+  const shown = logEntries.slice(-14);
+  for (const e of shown) {
+    ctx.fillStyle = '#9FB4D8';
+    ctx.fillText('[' + fmtTime(e.t) + ']', 204, y);
+    ctx.fillStyle = '#EAF2FF';
+    wrapText(e.text, 268, y, 490, 17);
+    y += 34;
+  }
+  if (!shown.length) { ctx.fillStyle = '#9FB4D8'; ctx.fillText('Belum ada penemuan. Terbang dan scan planet!', 204, 140); }
+  ctx.font = '12px system-ui, sans-serif'; ctx.fillStyle = '#9FB4D8';
+  ctx.fillText('L / klik Log untuk menutup', 204, 452);
+}
+function wrapText(text, x, y, maxW, lh) {
+  const lines = wrapLines(text, maxW);
+  for (const ln of lines) { ctx.fillText(ln, x, y); y += lh; }
+}
+// same word-wrap as wrapText, but returns the lines instead of drawing them
+function wrapLines(text, maxW) {
+  const words = text.split(' ');
+  const lines = [];
+  let line = '';
+  for (const w of words) {
+    const test = line ? line + ' ' + w : w;
+    if (ctx.measureText(test).width > maxW && line) { lines.push(line); line = w; }
+    else line = test;
+  }
+  if (line) lines.push(line);
+  return lines;
+}
+function drawBigMap() {
+  ctx.fillStyle = 'rgba(3,6,16,0.92)'; ctx.fillRect(0, 0, VW, VH);
+  const MW = 760, MH = 460, mx = (VW - MW) / 2, my = 40;
+  const sx = MW / CONFIG.WORLD_W, sy = MH / CONFIG.WORLD_H;
+  ctx.fillStyle = '#0A1230';
+  roundRect(mx, my, MW, MH, 10); ctx.fill();
+  ctx.strokeStyle = '#3a5a8c'; ctx.lineWidth = 1.5;
+  roundRect(mx, my, MW, MH, 10); ctx.stroke();
+  ctx.save();
+  roundRect(mx, my, MW, MH, 10); ctx.clip();
+  for (const v of visited) {
+    const g = ctx.createRadialGradient(mx + v.x * sx, my + v.y * sy, 2, mx + v.x * sx, my + v.y * sy, 30);
+    g.addColorStop(0, 'rgba(140,170,255,0.35)'); g.addColorStop(1, 'rgba(140,170,255,0)');
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.arc(mx + v.x * sx, my + v.y * sy, 30, 0, Math.PI * 2); ctx.fill();
+  }
+  // ship marker first — site labels draw on top, never under the marker
+  ctx.fillStyle = '#FFC94D';
+  ctx.beginPath(); ctx.arc(mx + ship.x * sx, my + ship.y * sy, 5, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.arc(mx + ship.x * sx, my + ship.y * sy, 8, 0, Math.PI * 2); ctx.stroke();
+  // fuel-can diamonds (map coords) — a label pill must never touch one; if the
+  // right-side pill would collide, the label flips to the left of its dot
+  const canPts = fuelCans.filter(c => !c.taken).map(c => ({ x: mx + c.x * sx, y: my + c.y * sy }));
+  function labelFlips(dx, dy, lw) {
+    const rx = dx + 6, ry = dy - 7, rw = lw + 8, rh = 17; // right-side pill rect
+    if (dx - 10 - lw < mx + 4) return false; // no room on the left — keep right
+    // also flip when the right-side pill would run off the panel's right edge
+    if (rx + rw > mx + MW - 4) return true;
+    return canPts.some(p => p.x > rx - 6 && p.x < rx + rw + 6 && p.y > ry - 6 && p.y < ry + rh + 6);
+  }
+  for (const s of SITES) {
+    const dx = mx + s.x * sx, dy = my + s.y * sy;
+    ctx.fillStyle = s.id === 'home' ? '#7CFF9B' : (s.scanned ? '#9FB4D8' : '#FFC94D');
+    ctx.beginPath(); ctx.arc(dx, dy, 6, 0, Math.PI * 2); ctx.fill();
+    const label = s.name + (s.id !== 'home' && !s.scanned ? '  ?' : '');
+    ctx.font = 'bold 12px system-ui, sans-serif';
+    const lw = ctx.measureText(label).width;
+    // home label sits ABOVE its dot (ship docks there; left would clip off-panel, right collides with the marker)
+    const lx = s.id === 'home' ? dx - lw / 2 : (labelFlips(dx, dy, lw) ? dx - 10 - lw : dx + 10);
+    const ly = s.id === 'home' ? dy - 15 : dy + 4;
+    ctx.fillStyle = 'rgba(3,6,16,0.85)';
+    roundRect(lx - 4, ly - 11, lw + 8, 17, 4); ctx.fill();
+    ctx.fillStyle = s.id === 'home' ? '#7CFF9B' : (s.scanned ? '#9FB4D8' : '#FFC94D');
+    ctx.textAlign = 'left';
+    ctx.fillText(label, lx, ly);
+  }
+  for (const fl of FLARE_ZONES) {
+    ctx.strokeStyle = 'rgba(255,122,26,0.8)'; ctx.lineWidth = 1.5;
+    ctx.setLineDash([8, 6]);
+    ctx.beginPath(); ctx.arc(mx + fl.x * sx, my + fl.y * sy, fl.r * sx, 0, Math.PI * 2); ctx.stroke();
+    ctx.setLineDash([]);
+  }
+  for (const an of ANOMALIES) {
+    const dx = mx + an.x * sx, dy = my + an.y * sy;
+    ctx.fillStyle = an.scanned ? '#9FB4D8' : '#7CF5DD';
+    ctx.beginPath(); ctx.arc(dx, dy, 5, 0, Math.PI * 2); ctx.fill();
+    const label = an.name + (an.scanned ? '' : '  ?');
+    ctx.font = 'bold 12px system-ui, sans-serif';
+    const lw = ctx.measureText(label).width;
+    const lx = labelFlips(dx, dy, lw) ? dx - 10 - lw : dx + 10;
+    const ly = dy + 4;
+    ctx.fillStyle = 'rgba(3,6,16,0.85)';
+    roundRect(lx - 4, ly - 11, lw + 8, 17, 4); ctx.fill();
+    ctx.fillStyle = an.scanned ? '#9FB4D8' : '#7CF5DD';
+    ctx.textAlign = 'left';
+    ctx.fillText(label, lx, ly);
+  }
+  for (const c of fuelCans) {
+    if (c.taken) continue;
+    const cx = mx + c.x * sx, cy = my + c.y * sy;
+    ctx.fillStyle = '#FFB020';
+    ctx.beginPath(); ctx.moveTo(cx, cy - 5); ctx.lineTo(cx + 5, cy); ctx.lineTo(cx, cy + 5); ctx.lineTo(cx - 5, cy); ctx.closePath(); ctx.fill();
+  }
+  // mystery quest clues: cyan diamonds (taken ones vanish)
+  for (const c of CLUES) {
+    if (c.taken) continue;
+    const cx = mx + c.x * sx, cy = my + c.y * sy;
+    ctx.fillStyle = '#7CF5DD';
+    ctx.beginPath(); ctx.moveTo(cx, cy - 5); ctx.lineTo(cx + 5, cy); ctx.lineTo(cx, cy + 5); ctx.lineTo(cx - 5, cy); ctx.closePath(); ctx.fill();
+  }
+  // alien vessel: violet dot + label until the encounter is resolved
+  if (!ALIEN_SITE.done) {
+    const dx = mx + ALIEN_SITE.x * sx, dy = my + ALIEN_SITE.y * sy;
+    ctx.fillStyle = '#B78CFF';
+    ctx.beginPath(); ctx.arc(dx, dy, 6, 0, Math.PI * 2); ctx.fill();
+    const label = 'Kapal Asing  ?';
+    ctx.font = 'bold 12px system-ui, sans-serif';
+    const lw = ctx.measureText(label).width;
+    const lx = labelFlips(dx, dy, lw) ? dx - 10 - lw : dx + 10;
+    const ly = dy + 4;
+    ctx.fillStyle = 'rgba(3,6,16,0.85)';
+    roundRect(lx - 4, ly - 11, lw + 8, 17, 4); ctx.fill();
+    ctx.fillStyle = '#B78CFF';
+    ctx.textAlign = 'left';
+    ctx.fillText(label, lx, ly);
+  }
+  ctx.restore();
+  ctx.textAlign = 'left'; ctx.font = 'bold 16px system-ui, sans-serif'; ctx.fillStyle = '#FFC94D';
+  ctx.fillText('PETA SEKTOR — Sabuk Asteroid', mx + 4, my - 12);
+  ctx.font = '12px system-ui, sans-serif'; ctx.fillStyle = '#9FB4D8';
+  // two short lines, both ending well before the bottom-right DOM buttons
+  ctx.fillText('M / Esc menutup  •  ● emas = situs  •  ● cyan = anomali  •  ◆ oranye = bahan bakar', mx + 4, my + MH + 18);
+  ctx.fillText('◆ cyan = clue astronot  •  ● ungu = kapal asing  •  garis oranye = suar surya', mx + 4, my + MH + 34);
+}
+function drawDialog() {
+  // alien encounter: the sim is frozen (mode 'dialog') until A or B is picked.
+  // Esc is ignored on purpose; clicking outside the buttons does nothing.
+  ctx.fillStyle = 'rgba(3,6,16,0.72)'; ctx.fillRect(0, 0, VW, VH);
+  const PW = 640, PH = 300, px = (VW - PW) / 2, py = (VH - PH) / 2;
+  ctx.fillStyle = 'rgba(10,14,34,0.96)';
+  roundRect(px, py, PW, PH, 14); ctx.fill();
+  ctx.strokeStyle = '#B78CFF'; ctx.lineWidth = 2;
+  roundRect(px, py, PW, PH, 14); ctx.stroke();
+  ctx.textAlign = 'left';
+  ctx.font = 'bold 17px system-ui, sans-serif'; ctx.fillStyle = '#B78CFF';
+  ctx.fillText('👽 ZYX — MAKHLUK DARI NEBULA VARN', px + 24, py + 34);
+  // Zyx portrait (left), drawn as-is on its dark violet background inside a
+  // rounded frame — no keying needed. The quote shifts right when it is ready.
+  const pz = IMGS.zyx;
+  const hasZyx = pz && pz.complete && pz.naturalWidth > 0;
+  if (hasZyx) {
+    ctx.save();
+    roundRect(px + 24, py + 52, 120, 120, 12); ctx.clip();
+    ctx.drawImage(pz, px + 24, py + 52, 120, 120);
+    ctx.restore();
+    ctx.strokeStyle = '#B78CFF'; ctx.lineWidth = 1.5;
+    roundRect(px + 24, py + 52, 120, 120, 12); ctx.stroke();
+  }
+  ctx.font = '14px system-ui, sans-serif'; ctx.fillStyle = '#EAF2FF';
+  wrapText('"Kapten Bima... kapalmu berisik, tapi hatimu tenang. Aku Zyx, dari Nebula Varn. Satu Kristal saja untuk pulang — sebagai gantinya, aku bisa memberkatimu... atau tidak."', hasZyx ? px + 160 : px + 24, py + 62, hasZyx ? PW - 48 - 136 : PW - 48, 19);
+  // choice buttons (hit rects stored for the canvas click handler)
+  const bw = 272, bh = 64, by = py + PH - 88;
+  const ax = px + 24, bx = px + PW - 24 - bw;
+  dialogBtns.a = { x: ax, y: by, w: bw, h: bh };
+  dialogBtns.b = { x: bx, y: by, w: bw, h: bh };
+  ctx.fillStyle = 'rgba(57,230,200,0.22)';
+  roundRect(ax, by, bw, bh, 10); ctx.fill();
+  ctx.strokeStyle = '#39E6C8'; ctx.lineWidth = 1.5;
+  roundRect(ax, by, bw, bh, 10); ctx.stroke();
+  ctx.fillStyle = '#39E6C8'; ctx.font = 'bold 14px system-ui, sans-serif';
+  ctx.fillText('A  [1]  —  Sapa dengan ramah', ax + 14, by + 22);
+  ctx.fillStyle = '#EAF2FF'; ctx.font = '12px system-ui, sans-serif';
+  ctx.fillText('"Salam dari Bumi, kawan."', ax + 14, by + 44);
+  ctx.fillStyle = 'rgba(255,85,68,0.18)';
+  roundRect(bx, by, bw, bh, 10); ctx.fill();
+  ctx.strokeStyle = '#FF5544'; ctx.lineWidth = 1.5;
+  roundRect(bx, by, bw, bh, 10); ctx.stroke();
+  ctx.fillStyle = '#FF6B5E'; ctx.font = 'bold 14px system-ui, sans-serif';
+  ctx.fillText('B  [2]  —  Usir dengan kasar', bx + 14, by + 22);
+  ctx.fillStyle = '#EAF2FF'; ctx.font = '12px system-ui, sans-serif';
+  ctx.fillText('"Minggir, aku tak punya waktu."', bx + 14, by + 44);
+  ctx.font = '12px system-ui, sans-serif'; ctx.fillStyle = '#9FB4D8'; ctx.textAlign = 'center';
+  ctx.fillText('Klik pilihan atau tekan 1 / 2  •  Esc tidak bisa melewati pilihan ini', VW / 2, py + PH - 14);
+  ctx.textAlign = 'left';
+}
+function drawMenu() {
+  ctx.fillStyle = 'rgba(3,6,16,0.78)'; ctx.fillRect(0, 0, VW, VH);
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 52px Georgia, serif'; ctx.fillStyle = '#FFC94D';
+  ctx.fillText('GARUDA-1', VW / 2, 130);
+  ctx.font = 'bold 20px system-ui, sans-serif'; ctx.fillStyle = '#EAF2FF';
+  ctx.fillText('Penjelajah Sabuk Asteroid', VW / 2, 164);
+  ctx.font = '15px system-ui, sans-serif'; ctx.fillStyle = '#9FB4D8';
+  ctx.fillText('Kapten Bima, pilot Garuda-1. Petakan sektor ini: scan 3 planet + 1 stasiun rusak,', VW / 2, 210);
+  ctx.fillText('tambang 60 Kristal dari asteroid berkristal, lalu docking di Stasiun Garuda untuk menang.', VW / 2, 232);
+  ctx.fillText('Docking di planet / stasiun mana pun mengisi bahan bakar. Tangki oranye juga mengambang di tengah rute.', VW / 2, 258);
+  ctx.fillText('Ada juga anomali tersembunyi (peti kargo, satelit tua, kapsul) — scan untuk bonus Kristal.', VW / 2, 280);
+  ctx.fillText('Misteri: 5 clue Astronot Tersesat tersebar di sektor ini — kumpulkan semuanya.', VW / 2, 304);
+  ctx.fillText('Dan waspada: ada kapal asing di sektor timur. Dekati... dan pilih jawabanmu.', VW / 2, 326);
+  ctx.font = 'bold 14px system-ui, sans-serif'; ctx.fillStyle = '#39E6C8';
+  ctx.fillText('W thrust  •  A/D putar  •  S rem  •  Spasi / klik-tahan: laser tambang', VW / 2, 352);
+  ctx.fillText('E scan  •  M peta  •  L log  •  P jeda', VW / 2, 376);
+  ctx.font = 'bold 18px system-ui, sans-serif'; ctx.fillStyle = '#FFC94D';
+  const blink = Math.floor(time * 2) % 2 === 0;
+  if (blink) ctx.fillText('— Klik atau tekan Enter untuk mulai —', VW / 2, 416);
+  ctx.font = '12px system-ui, sans-serif'; ctx.fillStyle = '#6E84A8';
+  ctx.fillText('Hati-hati: tabrakan asteroid & suar surya merusak hull. Bahan bakar habis = tamat.', VW / 2, 452);
+  ctx.textAlign = 'left';
+}
+function drawEnd(win, reason) {
+  ctx.fillStyle = win ? 'rgba(4,20,10,0.82)' : 'rgba(20,4,6,0.82)';
+  ctx.fillRect(0, 0, VW, VH);
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 44px Georgia, serif';
+  ctx.fillStyle = win ? '#7CFF9B' : '#FF6B5E';
+  ctx.fillText(win ? 'SEKTOR TERPETAKAN!' : 'MISI GAGAL', VW / 2, 160);
+  ctx.font = '16px system-ui, sans-serif'; ctx.fillStyle = '#EAF2FF';
+  ctx.fillText(reason, VW / 2, 200);
+  ctx.font = '15px system-ui, sans-serif'; ctx.fillStyle = '#9FB4D8';
+  ctx.fillText('Waktu: ' + fmtTime(time) + '   •   Kristal: ' + Math.floor(ship.kristal) + '   •   Situs di-scan: ' + scannedCount() + ' / 4   •   Log: ' + logEntries.length + ' entri', VW / 2, 240);
+  if (win) {
+    ctx.font = 'bold 16px system-ui, sans-serif'; ctx.fillStyle = '#FFC94D';
+    ctx.fillText('Kapten Bima pulang sebagai penjelajah yang memetakan sabuk asteroid. 🚀', VW / 2, 280);
+  }
+  ctx.font = 'bold 16px system-ui, sans-serif'; ctx.fillStyle = '#EAF2FF';
+  if (Math.floor(time * 2) % 2 === 0) ctx.fillText('Tekan R / Enter untuk main lagi', VW / 2, 330);
+  ctx.textAlign = 'left';
+}
+function drawPaused() {
+  ctx.fillStyle = 'rgba(3,6,16,0.7)'; ctx.fillRect(0, 0, VW, VH);
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 40px Georgia, serif'; ctx.fillStyle = '#EAF2FF';
+  ctx.fillText('JEDA', VW / 2, 250);
+  ctx.font = '15px system-ui, sans-serif'; ctx.fillStyle = '#9FB4D8';
+  ctx.fillText('Tekan P untuk lanjut', VW / 2, 286);
+  ctx.textAlign = 'left';
+}
+function render() {
+  // scale the logical 960x540 coordinate system onto the hi-DPI backing store
+  ctx.setTransform(canvas.width / VW, 0, 0, canvas.height / VH, 0, 0);
+  // world-space only: dynamic zoom + shake. HUD is never transformed.
+  ctx.save();
+  ctx.translate(VW / 2, VH / 2);
+  ctx.scale(zoomCur, zoomCur);
+  ctx.translate(-VW / 2, -VH / 2);
+  if (shake > 0) ctx.translate(rnd(-1, 1) * shake * 8, rnd(-1, 1) * shake * 8);
+  drawWorld();
+  ctx.restore();
+  drawVignette();
+  if (mode === 'menu') { drawMenu(); }
+  else {
+    if (mode !== 'win' && mode !== 'over') drawHUD();
+    if (showMap) drawBigMap();
+    if (showLog) drawLogPanel();
+    if (mode === 'paused') drawPaused();
+    if (mode === 'dialog') drawDialog();
+    if (mode === 'win') drawEnd(true, window.__GARUDA__.lastEnd ? window.__GARUDA__.lastEnd.reason : 'Sektor terpetakan!');
+    if (mode === 'over') drawEnd(false, window.__GARUDA__.lastEnd ? window.__GARUDA__.lastEnd.reason : 'Misi gagal.');
+  }
+}
+
+/* ---------- main loop: rAF + fixed-step 120 Hz accumulator ---------- */
+let lastT = 0, acc = 0;
+function loop(t) {
+  requestAnimationFrame(loop);
+  if (!lastT) lastT = t;
+  let rawDt = (t - lastT) / 1000;
+  lastT = t;
+  const dt = Math.min(rawDt, 1 / 30); // clamp (game-engine rule)
+  if (mode === 'playing') {
+    if (hitStop > 0) { hitStop -= dt; }
+    else {
+      acc += dt;
+      let n = 0;
+      while (acc >= CONFIG.STEP && n < 12) { step(CONFIG.STEP); acc -= CONFIG.STEP; n++; if (mode !== 'playing') { acc = 0; break; } }
+      if (n >= 12) acc = 0;
+    }
+  } else {
+    time += dt * 0.2; // gentle idle animation on menus
+  }
+  // --- render-only feel: banking + dynamic zoom + mining shake (sim untouched) ---
+  const spd = Math.hypot(ship.vx, ship.vy);
+  const turnIn = (keys['a'] || keys['arrowleft'] ? -1 : 0) + (keys['d'] || keys['arrowright'] ? 1 : 0);
+  const bankT = clamp(turnIn * 0.16, -0.18, 0.18);
+  bankCur += (bankT - bankCur) * Math.min(1, 6 * dt);
+  const zoomT = 1 - clamp(spd / CONFIG.MAX_SPEED, 0, 1) * 0.12;
+  zoomCur += (zoomT - zoomCur) * Math.min(1, 1.6 * dt);
+  if (mode === 'playing' && (keys[' '] || mouse.down) && nearestCrystal()) shake = Math.max(shake, 0.1);
+  render();
+}
+
+/* ---------- debug hook + self-tests ---------- */
+window.__GARUDA__ = {
+  lastEnd: null,
+  state: () => ({
+    mode, time: +time.toFixed(1),
+    ship: { x: Math.round(ship.x), y: Math.round(ship.y), vx: +ship.vx.toFixed(1), vy: +ship.vy.toFixed(1), angle: +ship.angle.toFixed(2), fuel: +ship.fuel.toFixed(1), hull: +ship.hull.toFixed(1), kristal: +ship.kristal.toFixed(1), docked: ship.docked, dockedAt: ship.dockedAt },
+    scanned: scannedCount(), log: logEntries.length, asteroids: asteroids.length,
+    crystalLeft: asteroids.filter(a => a.kind === 'crystal').length,
+    assets: assetsLoaded + '/' + assetsTotal,
+    sites: SITES.map(s => ({ id: s.id, name: s.name, x: s.x, y: s.y, r: s.r, scanned: !!s.scanned })),
+    fuelCans: fuelCans.map(c => ({ x: Math.round(c.x), y: Math.round(c.y), taken: c.taken })),
+    anomalies: ANOMALIES.map(a => ({ id: a.id, name: a.name, x: a.x, y: a.y, r: a.r, scanned: !!a.scanned })),
+    comet: comet ? { x: Math.round(comet.x), y: Math.round(comet.y) } : null,
+    clues: CLUES.map(c => ({ id: c.id, x: c.x, y: c.y, taken: c.taken })),
+    clueCount: clueCount(),
+    alien: { x: ALIEN_SITE.x, y: ALIEN_SITE.y, done: ALIEN_SITE.done, boost: ship.alienBoost },
+    dialog: dialog ? dialog.kind : null,
+    asteroidList: asteroids.map(a => ({ x: Math.round(a.x), y: Math.round(a.y), kind: a.kind, r: Math.round(a.r), hp: +a.hp.toFixed(1) }))
+  }),
+  send: (action, arg) => {
+    if (action === 'start') startGame();
+    else if (action === 'restart') { resetGame(); mode = 'playing'; }
+    else if (action === 'teleport') { ship.x = arg.x; ship.y = arg.y; ship.vx = 0; ship.vy = 0; cam.x = clamp(ship.x - VW / 2, 0, CONFIG.WORLD_W - VW); cam.y = clamp(ship.y - VH / 2, 0, CONFIG.WORLD_H - VH); }
+    else if (action === 'set') { if (arg.kristal !== undefined) ship.kristal = arg.kristal; if (arg.fuel !== undefined) ship.fuel = arg.fuel; if (arg.hull !== undefined) ship.hull = arg.hull; }
+    else if (action === 'scanAll') { for (const s of SITES) if (s.id !== 'home' && !s.scanned) { s.scanned = true; addLog(s.blurb); } }
+    else if (action === 'key') { keys[arg] = true; setTimeout(() => { keys[arg] = false; }, arg === ' ' ? 50 : 50); }
+    else if (action === 'keydown') { keys[arg] = true; }
+    else if (action === 'keyup') { keys[arg] = false; }
+    else if (action === 'scan') { tryScan(); }
+    else if (action === 'aim') { ship.angle = arg; }
+    else if (action === 'mine') { mouse.down = true; setTimeout(() => { mouse.down = false; }, 100); }
+    else if (action === 'choose') { alienChoose(arg); }
+    return window.__GARUDA__.state();
+  },
+  step: (seconds) => {
+    const n = Math.round(seconds / CONFIG.STEP);
+    for (let i = 0; i < n && mode === 'playing'; i++) step(CONFIG.STEP);
+    return window.__GARUDA__.state();
+  },
+  runSelfTests: () => {
+    const out = [];
+    const t = (name, pass, info) => out.push({ name, pass: !!pass, info: info || '' });
+    // 1. assets loaded
+    let allOk = true, missing = [];
+    for (const k in IMGS) { if (!IMGS[k].complete || !IMGS[k].naturalWidth) { allOk = false; missing.push(k); } }
+    t('assetsLoaded', allOk, missing.join(',') || assetsLoaded + '/' + assetsTotal);
+    // 2. finite coords/velocities after 600 steps of thrust+rotate
+    resetGame(); mode = 'playing';
+    keys['w'] = true; keys['a'] = true;
+    for (let i = 0; i < 600; i++) step(CONFIG.STEP);
+    keys['w'] = false; keys['a'] = false;
+    t('finiteState', Number.isFinite(ship.x) && Number.isFinite(ship.y) && Number.isFinite(ship.vx) && Number.isFinite(ship.vy) &&
+      ship.x >= 0 && ship.x <= CONFIG.WORLD_W && ship.y >= 0 && ship.y <= CONFIG.WORLD_H,
+      'x=' + Math.round(ship.x) + ' y=' + Math.round(ship.y) + ' v=' + Math.round(Math.hypot(ship.vx, ship.vy)));
+    // 3. collision self-consistency: overlap -> separated, hull down
+    resetGame(); mode = 'playing';
+    const a0 = asteroids.find(a => a.kind === 'rock');
+    ship.x = a0.x; ship.y = a0.y; ship.vx = 0; ship.vy = 0; ship.invuln = 0;
+    const h0 = ship.hull;
+    step(CONFIG.STEP);
+    t('collisionConsistency', dist(ship.x, ship.y, a0.x, a0.y) >= a0.r + CONFIG.SHIP_R - 0.5 && ship.hull < h0,
+      'd=' + Math.round(dist(ship.x, ship.y, a0.x, a0.y)) + ' hull ' + h0 + '->' + ship.hull);
+    // 4. mining adds kristal (assert on any crystal asteroid: the laser targets the
+    // nearest one, which is not always c0 when asteroids cluster)
+    resetGame(); mode = 'playing';
+    const c0 = asteroids.find(a => a.kind === 'crystal');
+    const hpBefore = asteroids.filter(a => a.kind === 'crystal').reduce((s, a) => s + a.hp, 0);
+    ship.x = c0.x + c0.r + 40; ship.y = c0.y; ship.vx = 0; ship.vy = 0;
+    keys[' '] = true;
+    for (let i = 0; i < 240; i++) step(CONFIG.STEP);
+    keys[' '] = false;
+    const hpAfter = asteroids.filter(a => a.kind === 'crystal').reduce((s, a) => s + a.hp, 0);
+    t('miningAddsKristal', ship.kristal > 1 && hpAfter < hpBefore,
+      'kristal=' + ship.kristal.toFixed(1) + ' crystalHp ' + hpBefore.toFixed(0) + '->' + hpAfter.toFixed(0));
+    // 5. scan adds log
+    resetGame(); mode = 'playing';
+    const s1 = SITES[1];
+    ship.x = s1.x + s1.r + 100; ship.y = s1.y; ship.vx = 0; ship.vy = 0;
+    const l0 = logEntries.length;
+    tryScan();
+    t('scanAddsLog', s1.scanned && logEntries.length === l0 + 1, 'log ' + l0 + '->' + logEntries.length);
+    // 6. dock refuels
+    resetGame(); mode = 'playing';
+    ship.fuel = 40; ship.x = SITES[0].x + 100; ship.y = SITES[0].y; ship.vx = 0; ship.vy = 0;
+    for (let i = 0; i < 240; i++) step(CONFIG.STEP);
+    t('dockRefuels', ship.docked && ship.fuel > 40, 'docked=' + ship.docked + ' fuel=' + ship.fuel.toFixed(1));
+    // 7. win path
+    resetGame(); mode = 'playing';
+    for (const s of SITES) if (s.id !== 'home') s.scanned = true;
+    ship.kristal = CONFIG.WIN_KRISTAL;
+    ship.x = SITES[0].x + 100; ship.y = SITES[0].y; ship.vx = 0; ship.vy = 0;
+    for (let i = 0; i < 120 && mode === 'playing'; i++) step(CONFIG.STEP);
+    t('winPath', mode === 'win', 'mode=' + mode);
+    // 8. lose path (hull)
+    resetGame(); mode = 'playing';
+    ship.hull = 5;
+    const a1 = asteroids.find(a => a.kind === 'rock');
+    ship.x = a1.x; ship.y = a1.y; ship.vx = 0; ship.vy = 0; ship.invuln = 0;
+    step(CONFIG.STEP);
+    t('losePath', mode === 'over', 'mode=' + mode);
+    // 9. menu -> playing handoff
+    resetGame(); mode = 'menu';
+    startGame();
+    t('inputHandoff', mode === 'playing', 'mode=' + mode);
+    // 10. idle route reaches terminal loss (fuel + drifting flares, <= 150 s game time)
+    resetGame(); mode = 'playing';
+    // start mid-sector: an idle ship parked at spawn can be knocked into the
+    // home dock (a safe haven) and survive — that is a feature, not a stall.
+    // The invariant is that no input out in the field still ends the game.
+    ship.x = 2100; ship.y = 1600; ship.vx = 0; ship.vy = 0;
+    let idleDead = false;
+    for (let s = 0; s < 150 && mode === 'playing'; s++) {
+      for (let i = 0; i < 120; i++) step(CONFIG.STEP);
+      if (mode !== 'playing') { idleDead = true; break; }
+    }
+    t('idleLoss', idleDead, 'mode=' + mode + ' time=' + time.toFixed(0) + 's fuel=' + ship.fuel.toFixed(0) + ' hull=' + ship.hull.toFixed(0));
+    // 11. fuel canister pickup restores ~25 fuel and respawns after 60 s
+    resetGame(); mode = 'playing';
+    const can0 = fuelCans[0];
+    ship.fuel = 40; ship.x = can0.x; ship.y = can0.y; ship.vx = 0; ship.vy = 0;
+    step(CONFIG.STEP);
+    const fuelAfter = ship.fuel, tookCan = can0.taken;
+    // park somewhere safe (home area is asteroid-free) while the respawn timer runs
+    ship.x = SITES[0].x; ship.y = SITES[0].y + 300; ship.vx = 0; ship.vy = 0;
+    for (let i = 0; i < 61 * 120 && mode === 'playing'; i++) step(CONFIG.STEP);
+    t('fuelPickup', tookCan && fuelAfter > 60 && fuelAfter <= 65.5 && !can0.taken && mode === 'playing',
+      'fuel 40->' + fuelAfter.toFixed(1) + ' taken=' + tookCan + ' respawned=' + !can0.taken + ' mode=' + mode);
+    // 12. anomaly scan adds a log entry and +5 Kristal (optional, not required for win)
+    resetGame(); mode = 'playing';
+    const an0 = ANOMALIES[0];
+    ship.x = an0.x + an0.r + 100; ship.y = an0.y; ship.vx = 0; ship.vy = 0;
+    const k0 = ship.kristal, l0b = logEntries.length;
+    tryScan();
+    t('anomalyScan', an0.scanned && logEntries.length === l0b + 1 && ship.kristal === k0 + CONFIG.ANOMALY_BONUS,
+      'log ' + l0b + '->' + logEntries.length + ' kristal ' + k0 + '->' + ship.kristal);
+    // 13. mystery quest: E near a clue collects it and logs the fragment
+    resetGame(); mode = 'playing';
+    const cl0 = CLUES[0];
+    ship.x = cl0.x + 200; ship.y = cl0.y; ship.vx = 0; ship.vy = 0;
+    const lc0 = logEntries.length;
+    tryScan();
+    t('cluePickup', cl0.taken && logEntries.length === lc0 + 1 && clueCount() === 1,
+      'clue 1 taken=' + cl0.taken + ' log ' + lc0 + '->' + logEntries.length);
+    // 14. mystery quest: all 5 clues -> +15 Kristal + completion log entry
+    resetGame(); mode = 'playing';
+    const kq0 = ship.kristal, lq0 = logEntries.length;
+    for (const c of CLUES) {
+      ship.x = c.x + 200; ship.y = c.y; ship.vx = 0; ship.vy = 0;
+      scanCd = 0;
+      tryScan();
+    }
+    t('clueQuest', CLUES.every(c => c.taken) && ship.kristal === kq0 + CONFIG.CLUE_REWARD && logEntries.length === lq0 + 6,
+      'clues ' + clueCount() + '/5 kristal ' + kq0 + '->' + ship.kristal + ' log +' + (logEntries.length - lq0));
+    // 15. alien encounter: choice A applies the upgrade (thrust +25%, fuel -20%)
+    resetGame(); mode = 'playing';
+    ship.fuel = 100;
+    ship.x = ALIEN_SITE.x - 250; ship.y = ALIEN_SITE.y; ship.vx = 0; ship.vy = 0;
+    for (let i = 0; i < 10 && mode === 'playing'; i++) step(CONFIG.STEP);
+    const dlgA = mode === 'dialog';
+    alienChoose('A');
+    const resumedA = mode === 'playing';
+    // fuel economy with the boost: 2 s of thrust should cost ~5.8 fuel (was 7.2)
+    ship.x = 2100; ship.y = 1600; ship.vx = 0; ship.vy = 0; ship.fuel = 100;
+    keys['w'] = true;
+    for (let i = 0; i < 240 && mode === 'playing'; i++) step(CONFIG.STEP);
+    keys['w'] = false;
+    t('alienChoiceA', dlgA && resumedA && ship.alienBoost && ship.fuel > 93.5 && ship.fuel < 95,
+      'dialog=' + dlgA + ' resumed=' + resumedA + ' boost=' + ship.alienBoost + ' fuel 100->' + ship.fuel.toFixed(1));
+    // 16. alien encounter: choice B halves the fuel immediately
+    resetGame(); mode = 'playing';
+    ship.fuel = 80;
+    ship.x = ALIEN_SITE.x - 250; ship.y = ALIEN_SITE.y; ship.vx = 0; ship.vy = 0;
+    for (let i = 0; i < 10 && mode === 'playing'; i++) step(CONFIG.STEP);
+    const dlgB = mode === 'dialog';
+    const fbB = ship.fuel; // ~79.99: one idle-drain step ran before the dialog froze the sim
+    alienChoose('B');
+    t('alienChoiceB', dlgB && mode === 'playing' && ship.fuel === Math.floor(fbB / 2),
+      'dialog=' + dlgB + ' fuel ' + fbB.toFixed(2) + '->' + ship.fuel);
+    // 17. alien encounter triggers exactly once
+    resetGame(); mode = 'playing';
+    ship.x = ALIEN_SITE.x - 250; ship.y = ALIEN_SITE.y; ship.vx = 0; ship.vy = 0;
+    for (let i = 0; i < 10 && mode === 'playing'; i++) step(CONFIG.STEP);
+    alienChoose('A');
+    ship.x = ALIEN_SITE.x - 250; ship.y = ALIEN_SITE.y; ship.vx = 0; ship.vy = 0;
+    for (let i = 0; i < 60 && mode === 'playing'; i++) step(CONFIG.STEP);
+    t('alienOnce', mode === 'playing' && dialog === null && ALIEN_SITE.done,
+      'mode=' + mode + ' done=' + ALIEN_SITE.done);
+    // 18. docking at a planet refuels (any site can dock; fuel +25/s, hull +4/s)
+    resetGame(); mode = 'playing';
+    const sp = SITES[1]; // Sangkuriang
+    ship.fuel = 40; ship.hull = 60;
+    ship.x = sp.x + sp.r + 40; ship.y = sp.y; ship.vx = 0; ship.vy = 0;
+    for (let i = 0; i < 240; i++) step(CONFIG.STEP);
+    t('dockAtPlanet', ship.docked && ship.dockedAt === 'sangkuriang' && ship.fuel > 40 && ship.hull > 60 && mode === 'playing',
+      'docked=' + ship.docked + ' at=' + ship.dockedAt + ' fuel 40->' + ship.fuel.toFixed(1) + ' hull 60->' + ship.hull.toFixed(1) + ' mode=' + mode);
+    // 19. docking at a planet with objectives done does NOT win (only home wins)
+    resetGame(); mode = 'playing';
+    for (const s of SITES) if (s.id !== 'home') s.scanned = true;
+    ship.kristal = CONFIG.WIN_KRISTAL;
+    ship.x = SITES[1].x + SITES[1].r + 40; ship.y = SITES[1].y; ship.vx = 0; ship.vy = 0;
+    for (let i = 0; i < 120 && mode === 'playing'; i++) step(CONFIG.STEP);
+    t('dockAtPlanetNoWin', mode === 'playing' && ship.docked && ship.dockedAt === 'sangkuriang',
+      'mode=' + mode + ' docked=' + ship.docked + ' at=' + ship.dockedAt);
+    // 20. alien portrait asset loaded for the dialog panel
+    t('alienPortrait', IMGS.zyx && IMGS.zyx.complete && IMGS.zyx.naturalWidth > 0,
+      'zyx ' + (IMGS.zyx ? IMGS.zyx.naturalWidth + 'x' + IMGS.zyx.naturalHeight : 'missing'));
+    resetGame(); mode = 'menu';
+    return out;
+  }
+};
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
